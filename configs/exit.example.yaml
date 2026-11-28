@@ -1,0 +1,23 @@
+role: exit
+server: tunnel.example.net:8443
+server_dial_socks5: 127.0.0.1:1080
+dial_socks5: ""
+tls:
+  cert_file: /etc/return-tunnel/tls.crt
+  key_file: /etc/return-tunnel/tls.key
+  peer_spki_pin: __ENTRY_SPKI_PIN__
+token_env: TUNNEL_TOKEN
+max_sessions: 4
+max_streams: 4096
+idle_timeout: 2m
+connect_timeout: 10s
+deny_private: true
+udp_queue_packets: 32
+udp_queue_bytes: 65536
+udp_max_queue_age: 50ms
+udp_resolve_cache_ttl: 60s
+udp_keepalive: 20s
+udp_datagram_max_age: 500ms
+udp_datagram_mtu: 1200
+udp_transport: tcp
+metrics_listen: ""
