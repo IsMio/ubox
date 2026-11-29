@@ -1,13 +1,22 @@
-# return-tunnel
+# ubox
 
 Reverse TLS 1.3 tunnel with a local SOCKS5 portal on the entry host and a target
 connector on the exit host. TCP, SOCKS5 CONNECT, SOCKS5 UDP ASSOCIATE, and a
 lower-latency native UDP carrier are supported.
 
-The exit dials the entry over TLS. `server_dial_socks5` places the host-to-host
-TLS connection and the native UDP carrier behind the same Shadowsocks or SOCKS5
-egress. `dial_socks5` optionally sends application traffic from the exit through
-another SOCKS5 proxy.
+The exit dials the entry over TLS. It can load an existing sing-box client JSON
+with `sing_box.config_file`; the tunnel connection, TCP application traffic,
+SOCKS5 UDP, and native UDP carrier then use the default outbound from that
+configuration. ubox embeds sing-box on the exit, so no separate sing-box
+process, inbound listener, or SOCKS entry is required. Only `outbounds` and the
+route final selection are used: ubox invokes the selected default outbound
+directly and does not evaluate sing-box route rules.
+
+The legacy `server_dial_socks5` and `dial_socks5` fields remain available when
+`sing_box` is not configured. `server_dial_socks5` places the host-to-host TLS
+connection and native UDP carrier behind a Shadowsocks or SOCKS5 egress, while
+`dial_socks5` sends application traffic through another SOCKS5 proxy. The
+fields are mutually exclusive with `sing_box`.
 
 ## UDP paths
 
@@ -64,14 +73,28 @@ The defaults are:
 Invalid UDP settings reject startup. `deny_private` is applied after cached
 resolution, so DNS caching cannot bypass the private-address check. `auto` uses
 the native carrier when negotiation succeeds and the compatible TCP path
-otherwise. Keep the default `tcp` until both endpoints have passed the tests in
-[deploy/README.md](deploy/README.md).
+otherwise. Keep the default `tcp` until both endpoints have been validated in a
+shadow deployment described in [deploy/README.md](deploy/README.md).
 
-## Build and test
+Example exit configuration:
+
+```yaml
+role: exit
+server: tunnel.example.net:8443
+server_dial_socks5: ""
+dial_socks5: ""
+sing_box:
+  config_file: /etc/return-tunnel/sing-box.json
+```
+
+The referenced file is a normal sing-box client JSON. It must define the
+outbounds and route final selection but must not define `inbounds`. The
+`sing_box` block is accepted only on the exit role.
+
+## Build
 
 ```sh
 gofmt -w cmd internal
-go test -count=1 ./...
 go vet ./...
 ```
 
@@ -86,24 +109,6 @@ The example configs contain all supported keys. Set the token through
 `TUNNEL_TOKEN` or another configured environment variable. `peer_spki_pin` is the
 SHA-256 hex digest of the peer certificate's DER SubjectPublicKeyInfo. Do not
 commit credentials, tokens, certificates, or private keys.
-
-## Verification tools
-
-`cmd/udp-echo` is a fixed UDP echo target. `cmd/udp-bench` reports loss,
-out-of-order delivery, latency percentiles, loss bursts, recovery time, and
-packets older than 500 ms through a direct path or one or more SOCKS5 UDP
-associations.
-
-```sh
-go run ./cmd/udp-echo -listen 0.0.0.0:9999
-go run ./cmd/udp-bench -target 127.0.0.1:9999 -seconds 60 -rate 20
-go run ./cmd/udp-bench -target 127.0.0.1:9999 -proxy 127.0.0.1:1080 \
-  -seconds 60 -rate 20 -streams 3
-```
-
-Use `scripts/udp_stun_probe.py` to test four or more targets from one persistent
-SOCKS5 association. Public STUN servers are for NAT classification only, not for
-performance baselines.
 
 ## Metrics
 

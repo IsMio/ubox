@@ -1,7 +1,9 @@
 role: exit
 server: tunnel.example.net:8443
-server_dial_socks5: 127.0.0.1:1080
+server_dial_socks5: ""
 dial_socks5: ""
+sing_box:
+  config_file: /etc/return-tunnel/sing-box.json
 tls:
   cert_file: /etc/return-tunnel/tls.crt
   key_file: /etc/return-tunnel/tls.key

@@ -1,11 +1,12 @@
 package main
 
 import (
-	"example.com/return-tunnel/internal/tunnel"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+
+	"github.com/IsMio/ubox/internal/tunnel"
 )
 
 func main() {
@@ -21,8 +22,14 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "check":
+		if err := tunnel.ValidateSingBoxConfig(cfg); err != nil {
+			fatal(err)
+		}
 		fmt.Println("configuration OK")
 	case "doctor":
+		if err := tunnel.ValidateSingBoxConfig(cfg); err != nil {
+			fatal(err)
+		}
 		fmt.Println("role=" + cfg.Role + " config=OK")
 	case "run":
 		if err := tunnel.Run(cfg, slog.New(slog.NewJSONHandler(os.Stderr, nil))); err != nil {

@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
@@ -20,7 +21,14 @@ func Run(cfg Config, log *slog.Logger) error {
 	if cfg.Role == "entry" {
 		return runEntry(cfg, log)
 	}
-	return runExit(cfg, log)
+	sb, err := startSingBox(cfg, log)
+	if err != nil {
+		return err
+	}
+	if sb != nil {
+		defer sb.Close()
+	}
+	return runExit(cfg, sb, log)
 }
 func runEntry(cfg Config, log *slog.Logger) error {
 	tc, e := tlsConfig(cfg, true)
@@ -147,14 +155,14 @@ func udpListenForTunnel(addr net.Addr) (string, error) {
 	}
 	return net.JoinHostPort(host, port), nil
 }
-func runExit(cfg Config, log *slog.Logger) error {
+func runExit(cfg Config, sb *singBoxRuntime, log *slog.Logger) error {
 	tc, e := tlsConfig(cfg, false)
 	if e != nil {
 		return e
 	}
 	delay := 500 * time.Millisecond
 	for {
-		raw, e := dialTunnelServer(cfg)
+		raw, e := dialTunnelServer(cfg, sb)
 		if e != nil {
 			log.Warn("tunnel server dial failed", "server", cfg.Server, "error", e)
 			time.Sleep(delay)
@@ -200,7 +208,7 @@ func runExit(cfg Config, log *slog.Logger) error {
 						}
 						go func(st net.Conn) {
 							defer st.Close()
-							if e := handleExitStream(st, cfg, codec, log); e != nil {
+							if e := handleExitStream(st, cfg, sb, codec, log); e != nil {
 								log.Warn("exit stream ended", "error", e)
 							}
 						}(st)
@@ -226,7 +234,14 @@ func runExit(cfg Config, log *slog.Logger) error {
 	}
 }
 
-func dialTunnelServer(cfg Config) (net.Conn, error) {
+func dialTunnelServer(cfg Config, sb *singBoxRuntime) (net.Conn, error) {
+	if sb != nil {
+		t, err := udpAddressTarget(cfg.Server)
+		if err != nil {
+			return nil, fmt.Errorf("invalid tunnel server address: %w", err)
+		}
+		return sb.dialTCP(context.Background(), t)
+	}
 	if cfg.ServerDialSOCKS5 == "" {
 		return net.DialTimeout("tcp", cfg.Server, time.Duration(cfg.ConnectTimeout))
 	}

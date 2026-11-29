@@ -322,7 +322,7 @@ func TestNativeUDPEndToEndThroughYamux(t *testing.T) {
 			}
 			go func() {
 				defer stream.Close()
-				_ = handleExitStream(stream, cfg, exitCodec, slog.Default())
+				_ = handleExitStream(stream, cfg, nil, exitCodec, slog.Default())
 			}()
 		}
 	}()
@@ -440,7 +440,7 @@ func TestNativeCarrierRoutesThroughServerDialSOCKS5(t *testing.T) {
 	cfg.Server = echo.LocalAddr().String()
 	cfg.ServerDialSOCKS5 = proxy
 	cfg.ConnectTimeout = Duration(time.Second)
-	carrier, err := newNativeCarrierTransport(cfg)
+	carrier, err := newNativeCarrierTransport(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

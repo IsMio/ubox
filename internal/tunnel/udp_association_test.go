@@ -33,7 +33,7 @@ func TestDirectUDPTransportReusesSourcePort(t *testing.T) {
 	second, secondPeer := udpEchoServer(t)
 	defer second.Close()
 
-	transport, err := newExitUDPTransport(Config{})
+	transport, err := newExitUDPTransport(Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestUDPExitAssociationRoundTrip(t *testing.T) {
 	defer client.Close()
 
 	go func() {
-		_ = udpExit(server, Config{IdleTimeout: Duration(time.Second)})
+		_ = udpExit(server, Config{IdleTimeout: Duration(time.Second)}, nil)
 	}()
 
 	destination := echo.LocalAddr().(*net.UDPAddr)

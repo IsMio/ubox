@@ -67,7 +67,7 @@ func handleStream(st net.Conn, proxy string, cfg Config) error {
 		}
 		return bridge(st, out)
 	case cmdUDP:
-		return udpExit(st, cfg)
+		return udpExit(st, cfg, nil)
 	default:
 		return errors.New("unknown stream command")
 	}

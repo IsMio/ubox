@@ -5,11 +5,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"gopkg.in/yaml.v3"
 	"os"
 	"regexp"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Duration time.Duration
@@ -28,29 +29,33 @@ type TLSConfig struct {
 	KeyFile     string `yaml:"key_file"`
 	PeerSPKIPin string `yaml:"peer_spki_pin"`
 }
+type SingBoxConfig struct {
+	ConfigFile string `yaml:"config_file"`
+}
 type Config struct {
-	Role               string    `yaml:"role"`
-	Listen             string    `yaml:"listen"`
-	TunnelListen       string    `yaml:"tunnel_listen"`
-	Server             string    `yaml:"server"`
-	ServerDialSOCKS5   string    `yaml:"server_dial_socks5"`
-	DialSOCKS5         string    `yaml:"dial_socks5"`
-	TLS                TLSConfig `yaml:"tls"`
-	TokenEnv           string    `yaml:"token_env"`
-	MaxSessions        int       `yaml:"max_sessions"`
-	MaxStreams         int       `yaml:"max_streams"`
-	IdleTimeout        Duration  `yaml:"idle_timeout"`
-	ConnectTimeout     Duration  `yaml:"connect_timeout"`
-	DenyPrivate        bool      `yaml:"deny_private"`
-	UDPQueuePackets    int       `yaml:"udp_queue_packets"`
-	UDPQueueBytes      int       `yaml:"udp_queue_bytes"`
-	UDPMaxQueueAge     Duration  `yaml:"udp_max_queue_age"`
-	UDPResolveCacheTTL Duration  `yaml:"udp_resolve_cache_ttl"`
-	UDPKeepAlive       Duration  `yaml:"udp_keepalive"`
-	UDPDatagramMaxAge  Duration  `yaml:"udp_datagram_max_age"`
-	UDPDatagramMTU     int       `yaml:"udp_datagram_mtu"`
-	MetricsListen      string    `yaml:"metrics_listen"`
-	UDPTransport       string    `yaml:"udp_transport"`
+	Role               string         `yaml:"role"`
+	Listen             string         `yaml:"listen"`
+	TunnelListen       string         `yaml:"tunnel_listen"`
+	Server             string         `yaml:"server"`
+	ServerDialSOCKS5   string         `yaml:"server_dial_socks5"`
+	DialSOCKS5         string         `yaml:"dial_socks5"`
+	TLS                TLSConfig      `yaml:"tls"`
+	TokenEnv           string         `yaml:"token_env"`
+	MaxSessions        int            `yaml:"max_sessions"`
+	MaxStreams         int            `yaml:"max_streams"`
+	IdleTimeout        Duration       `yaml:"idle_timeout"`
+	ConnectTimeout     Duration       `yaml:"connect_timeout"`
+	DenyPrivate        bool           `yaml:"deny_private"`
+	UDPQueuePackets    int            `yaml:"udp_queue_packets"`
+	UDPQueueBytes      int            `yaml:"udp_queue_bytes"`
+	UDPMaxQueueAge     Duration       `yaml:"udp_max_queue_age"`
+	UDPResolveCacheTTL Duration       `yaml:"udp_resolve_cache_ttl"`
+	UDPKeepAlive       Duration       `yaml:"udp_keepalive"`
+	UDPDatagramMaxAge  Duration       `yaml:"udp_datagram_max_age"`
+	UDPDatagramMTU     int            `yaml:"udp_datagram_mtu"`
+	MetricsListen      string         `yaml:"metrics_listen"`
+	UDPTransport       string         `yaml:"udp_transport"`
+	SingBox            *SingBoxConfig `yaml:"sing_box"`
 }
 
 var envPattern = regexp.MustCompile(`\$\{([A-Z_][A-Z0-9_]*)\}`)
@@ -139,6 +144,17 @@ func LoadConfig(path string) (Config, error) {
 func (c Config) Validate() error {
 	if c.Role != "entry" && c.Role != "exit" {
 		return errors.New("role must be entry or exit")
+	}
+	if c.SingBox != nil {
+		if c.Role != "exit" {
+			return errors.New("sing_box is only supported on the exit role")
+		}
+		if strings.TrimSpace(c.SingBox.ConfigFile) == "" {
+			return errors.New("sing_box.config_file is required")
+		}
+		if c.ServerDialSOCKS5 != "" || c.DialSOCKS5 != "" {
+			return errors.New("sing_box cannot be combined with server_dial_socks5 or dial_socks5")
+		}
 	}
 	if c.TokenEnv == "" || os.Getenv(c.TokenEnv) == "" {
 		return errors.New("token environment variable is missing")

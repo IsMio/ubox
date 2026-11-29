@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -130,7 +131,13 @@ func writeUDPAssociateReply(c net.Conn, u *net.UDPConn) error {
 	return err
 }
 
-func handleExitStream(st net.Conn, cfg Config, codec *nativeDatagramCodec, log *slog.Logger) error {
+func handleExitStream(
+	st net.Conn,
+	cfg Config,
+	sb *singBoxRuntime,
+	codec *nativeDatagramCodec,
+	log *slog.Logger,
+) error {
 	var h [4]byte
 	if _, e := io.ReadFull(st, h[:]); e != nil {
 		return e
@@ -140,13 +147,13 @@ func handleExitStream(st net.Conn, cfg Config, codec *nativeDatagramCodec, log *
 	}
 	if h[1] == cmdUDP {
 		if h[0] == 2 && cfg.UDPTransport == "auto" {
-			return udpExitNative(st, cfg, codec, log)
+			return udpExitNative(st, cfg, sb, codec, log)
 		}
 		if h[0] == 2 {
 			_, _ = st.Write([]byte{1})
 			return errors.New("native UDP transport is disabled")
 		}
-		return udpExit(st, cfg)
+		return udpExit(st, cfg, sb)
 	}
 	if h[1] != cmdConnect {
 		return errors.New("unsupported exit stream command")
@@ -163,7 +170,7 @@ func handleExitStream(st net.Conn, cfg Config, codec *nativeDatagramCodec, log *
 		}
 		t.Host = ips[0].String()
 	}
-	out, e := dialExitTarget(cfg, t)
+	out, e := dialExitTarget(cfg, sb, t)
 	if e != nil {
 		st.Write([]byte{1})
 		return e
@@ -175,7 +182,10 @@ func handleExitStream(st net.Conn, cfg Config, codec *nativeDatagramCodec, log *
 	return bridge(st, out)
 }
 
-func dialExitTarget(cfg Config, t target) (net.Conn, error) {
+func dialExitTarget(cfg Config, sb *singBoxRuntime, t target) (net.Conn, error) {
+	if sb != nil {
+		return sb.dialTCP(context.Background(), t)
+	}
 	if cfg.DialSOCKS5 != "" {
 		return socksDialTimeout(cfg.DialSOCKS5, t, time.Duration(cfg.ConnectTimeout))
 	}

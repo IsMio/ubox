@@ -287,8 +287,8 @@ func runEntryUDPAssociation(
 	return err
 }
 
-func udpExit(stream net.Conn, cfg Config) error {
-	transport, err := newExitUDPTransport(cfg)
+func udpExit(stream net.Conn, cfg Config, sb *singBoxRuntime) error {
+	transport, err := newExitUDPTransport(cfg, sb)
 	if err != nil {
 		return err
 	}
@@ -419,8 +419,11 @@ type directUDPTransport struct {
 	resolver *udpTargetResolver
 }
 
-func newExitUDPTransport(cfg Config) (exitUDPTransport, error) {
+func newExitUDPTransport(cfg Config, sb *singBoxRuntime) (exitUDPTransport, error) {
 	ttl := time.Duration(cfg.UDPResolveCacheTTL)
+	if sb != nil {
+		return newSingBoxUDPTransport(sb, cfg.DenyPrivate, ttl, nil)
+	}
 	if cfg.DialSOCKS5 != "" {
 		return newSocksUDPTransport(
 			cfg.DialSOCKS5,
@@ -439,8 +442,15 @@ func newExitUDPTransport(cfg Config) (exitUDPTransport, error) {
 	}, nil
 }
 
-func newNativeCarrierTransport(cfg Config) (exitUDPTransport, error) {
+func newNativeCarrierTransport(cfg Config, sb *singBoxRuntime) (exitUDPTransport, error) {
 	ttl := time.Duration(cfg.UDPResolveCacheTTL)
+	if sb != nil {
+		server, err := udpAddressTarget(cfg.Server)
+		if err != nil {
+			return nil, err
+		}
+		return newSingBoxUDPTransport(sb, false, ttl, &server)
+	}
 	if cfg.ServerDialSOCKS5 != "" {
 		// The tunnel server is operator configuration rather than a SOCKS
 		// destination, so deny_private only applies to exit traffic.

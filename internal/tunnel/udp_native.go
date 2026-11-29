@@ -817,13 +817,19 @@ type nativeExitAssociation struct {
 	targetGen uint32
 }
 
-func udpExitNative(control net.Conn, cfg Config, codec *nativeDatagramCodec, log *slog.Logger) error {
+func udpExitNative(
+	control net.Conn,
+	cfg Config,
+	sb *singBoxRuntime,
+	codec *nativeDatagramCodec,
+	log *slog.Logger,
+) error {
 	if codec == nil {
 		_, _ = control.Write([]byte{1})
 		return errors.New("native UDP capability is unavailable")
 	}
 	log.Debug("native UDP exit association starting", "native_cid", codec.cid)
-	carrier, err := newNativeCarrierTransport(cfg)
+	carrier, err := newNativeCarrierTransport(cfg, sb)
 	if err != nil {
 		_, _ = control.Write([]byte{1})
 		return fmt.Errorf("native UDP carrier SOCKS association: %w", err)
@@ -835,7 +841,7 @@ func udpExitNative(control net.Conn, cfg Config, codec *nativeDatagramCodec, log
 		_, _ = control.Write([]byte{1})
 		return err
 	}
-	transport, err := newExitUDPTransport(cfg)
+	transport, err := newExitUDPTransport(cfg, sb)
 	if err != nil {
 		_, _ = control.Write([]byte{1})
 		return err
