@@ -422,7 +422,13 @@ type directUDPTransport struct {
 func newExitUDPTransport(cfg Config, sb *singBoxRuntime) (exitUDPTransport, error) {
 	ttl := time.Duration(cfg.UDPResolveCacheTTL)
 	if sb != nil {
-		return newSingBoxUDPTransport(sb, cfg.DenyPrivate, ttl, nil)
+		return newSingBoxUDPTransport(
+			sb,
+			sb.outbound,
+			cfg.DenyPrivate,
+			ttl,
+			nil,
+		)
 	}
 	if cfg.DialSOCKS5 != "" {
 		return newSocksUDPTransport(
@@ -449,7 +455,13 @@ func newNativeCarrierTransport(cfg Config, sb *singBoxRuntime) (exitUDPTransport
 		if err != nil {
 			return nil, err
 		}
-		return newSingBoxUDPTransport(sb, false, ttl, &server)
+		return newSingBoxUDPTransport(
+			sb,
+			sb.tunnelOutbound,
+			false,
+			ttl,
+			&server,
+		)
 	}
 	if cfg.ServerDialSOCKS5 != "" {
 		// The tunnel server is operator configuration rather than a SOCKS

@@ -5,12 +5,14 @@ connector on the exit host. TCP, SOCKS5 CONNECT, SOCKS5 UDP ASSOCIATE, and a
 lower-latency native UDP carrier are supported.
 
 The exit dials the entry over TLS. It can load an existing sing-box client JSON
-with `sing_box.config_file`; the tunnel connection, TCP application traffic,
-SOCKS5 UDP, and native UDP carrier then use the default outbound from that
-configuration. ubox embeds sing-box on the exit, so no separate sing-box
-process, inbound listener, or SOCKS entry is required. Only `outbounds` and the
-route final selection are used: ubox invokes the selected default outbound
-directly and does not evaluate sing-box route rules.
+with `sing_box.config_file`. TCP application traffic, SOCKS5 UDP, and native UDP
+application traffic use the configuration's default outbound. Set
+`sing_box.tunnel_outbound` to a tag to send the host-to-host TLS connection and
+native UDP carrier through a different outbound. When it is empty, the tunnel
+uses the default outbound for backward compatibility. ubox embeds sing-box on
+the exit, so no separate sing-box process, inbound listener, or SOCKS entry is
+required. Only `outbounds` and the route final selection are used: ubox invokes
+the selected outbounds directly and does not evaluate sing-box route rules.
 
 The legacy `server_dial_socks5` and `dial_socks5` fields remain available when
 `sing_box` is not configured. `server_dial_socks5` places the host-to-host TLS
@@ -85,11 +87,14 @@ server_dial_socks5: ""
 dial_socks5: ""
 sing_box:
   config_file: /etc/return-tunnel/sing-box.json
+  tunnel_outbound: ss-hk
 ```
 
 The referenced file is a normal sing-box client JSON. It must define the
 outbounds and route final selection but must not define `inbounds`. The
-`sing_box` block is accepted only on the exit role.
+`sing_box` block is accepted only on the exit role. `tunnel_outbound` must
+match an outbound tag in that file; omit it to use `route.final` for both the
+tunnel and application traffic.
 
 ## Build
 

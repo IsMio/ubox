@@ -240,7 +240,7 @@ func dialTunnelServer(cfg Config, sb *singBoxRuntime) (net.Conn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid tunnel server address: %w", err)
 		}
-		return sb.dialTCP(context.Background(), t)
+		return sb.dialTunnelTCP(context.Background(), t)
 	}
 	if cfg.ServerDialSOCKS5 == "" {
 		return net.DialTimeout("tcp", cfg.Server, time.Duration(cfg.ConnectTimeout))

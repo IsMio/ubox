@@ -30,7 +30,8 @@ type TLSConfig struct {
 	PeerSPKIPin string `yaml:"peer_spki_pin"`
 }
 type SingBoxConfig struct {
-	ConfigFile string `yaml:"config_file"`
+	ConfigFile     string `yaml:"config_file"`
+	TunnelOutbound string `yaml:"tunnel_outbound"`
 }
 type Config struct {
 	Role               string         `yaml:"role"`

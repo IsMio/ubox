@@ -20,10 +20,11 @@ import (
 )
 
 type singBoxRuntime struct {
-	instance *box.Box
-	outbound adapter.Outbound
-	cancel   context.CancelFunc
-	timeout  time.Duration
+	instance       *box.Box
+	outbound       adapter.Outbound
+	tunnelOutbound adapter.Outbound
+	cancel         context.CancelFunc
+	timeout        time.Duration
 
 	closeOnce sync.Once
 	closeErr  error
@@ -48,11 +49,24 @@ func startSingBox(cfg Config, log *slog.Logger) (*singBoxRuntime, error) {
 		cancel()
 		return nil, fmt.Errorf("start sing-box instance: %w", err)
 	}
-	outbound := instance.Outbound().Default()
-	if outbound == nil {
+	defaultOutbound := instance.Outbound().Default()
+	if defaultOutbound == nil {
 		_ = instance.Close()
 		cancel()
 		return nil, errors.New("sing-box has no default outbound")
+	}
+	tunnelOutbound := defaultOutbound
+	if tag := cfg.SingBox.TunnelOutbound; tag != "" {
+		var found bool
+		tunnelOutbound, found = instance.Outbound().Outbound(tag)
+		if !found || tunnelOutbound == nil {
+			_ = instance.Close()
+			cancel()
+			return nil, fmt.Errorf(
+				"sing_box.tunnel_outbound %q was not found",
+				tag,
+			)
+		}
 	}
 
 	timeout := time.Duration(cfg.ConnectTimeout)
@@ -62,13 +76,15 @@ func startSingBox(cfg Config, log *slog.Logger) (*singBoxRuntime, error) {
 	log.Info(
 		"sing-box exit runtime started",
 		"config_file", cfg.SingBox.ConfigFile,
-		"default_outbound", outbound.Tag(),
+		"application_outbound", defaultOutbound.Tag(),
+		"tunnel_outbound", tunnelOutbound.Tag(),
 	)
 	return &singBoxRuntime{
-		instance: instance,
-		outbound: outbound,
-		cancel:   cancel,
-		timeout:  timeout,
+		instance:       instance,
+		outbound:       defaultOutbound,
+		tunnelOutbound: tunnelOutbound,
+		cancel:         cancel,
+		timeout:        timeout,
 	}, nil
 }
 
@@ -122,13 +138,28 @@ func (s *singBoxRuntime) Close() error {
 }
 
 func (s *singBoxRuntime) dialTCP(ctx context.Context, destination target) (net.Conn, error) {
+	return s.dialOutboundTCP(ctx, s.outbound, destination)
+}
+
+func (s *singBoxRuntime) dialTunnelTCP(
+	ctx context.Context,
+	destination target,
+) (net.Conn, error) {
+	return s.dialOutboundTCP(ctx, s.tunnelOutbound, destination)
+}
+
+func (s *singBoxRuntime) dialOutboundTCP(
+	ctx context.Context,
+	outbound adapter.Outbound,
+	destination target,
+) (net.Conn, error) {
 	address, err := singBoxDestination(destination)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	return s.outbound.DialContext(ctx, N.NetworkTCP, address)
+	return outbound.DialContext(ctx, N.NetworkTCP, address)
 }
 
 func singBoxDestination(destination target) (M.Socksaddr, error) {
@@ -145,6 +176,7 @@ func singBoxDestination(destination target) (M.Socksaddr, error) {
 
 type singBoxUDPTransport struct {
 	runtime  *singBoxRuntime
+	outbound adapter.Outbound
 	resolver *udpTargetResolver
 
 	initMu sync.Mutex
@@ -161,12 +193,14 @@ type singBoxUDPTransport struct {
 
 func newSingBoxUDPTransport(
 	runtime *singBoxRuntime,
+	outbound adapter.Outbound,
 	denyPrivate bool,
 	resolveCacheTTL time.Duration,
 	initial *target,
 ) (exitUDPTransport, error) {
 	transport := &singBoxUDPTransport{
 		runtime:  runtime,
+		outbound: outbound,
 		resolver: newUDPTargetResolver(denyPrivate, resolveCacheTTL),
 		ready:    make(chan struct{}),
 		closeCh:  make(chan struct{}),
@@ -226,7 +260,7 @@ func (t *singBoxUDPTransport) ensure(destination target) error {
 	t.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), t.runtime.timeout)
-	conn, err := t.runtime.outbound.ListenPacket(ctx, address)
+	conn, err := t.outbound.ListenPacket(ctx, address)
 	cancel()
 	if err != nil {
 		return err

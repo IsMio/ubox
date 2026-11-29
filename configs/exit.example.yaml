@@ -4,6 +4,7 @@ server_dial_socks5: ""
 dial_socks5: ""
 sing_box:
   config_file: /etc/return-tunnel/sing-box.json
+  tunnel_outbound: ""
 tls:
   cert_file: /etc/return-tunnel/tls.crt
   key_file: /etc/return-tunnel/tls.key
