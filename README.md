@@ -1,34 +1,10 @@
 # ubox
 
-`ubox` is a TLS 1.3 reverse tunnel with a local SOCKS5 portal on the entry host
-and an embedded sing-box runtime on the exit host.
-
-The entry accepts SOCKS5 CONNECT and UDP ASSOCIATE. Application traffic uses a
-long-lived TLS connection multiplexed by yamux. UDP is carried only by UoT v2
-over that stream. ubox does not start a sing-box inbound, listen on an
-additional sing-box port, or fall back to direct UDP, TCP carrier, SOCKS, or a
-legacy unencrypted UDP path.
-
-The exit builds a sing-box Router in the same process. Both endpoints are JSON.
-The exit config supplies only the outbound declarations and the two tags ubox
-needs:
-
-- `application_outbound` is the Route final outbound for SOCKS application
-  traffic.
-- `tunnel_outbound` is used only to dial the entry's TLS endpoint.
-
-Route rules and inbound metadata are created by ubox. Application connections
-are passed through `Router.RouteConnectionEx` and
-`Router.RoutePacketConnectionEx`; ubox does not call an application outbound
-directly and bypass the Router.
+`ubox` is a TLS 1.3 reverse tunnel runs on other proctols.
 
 ## Configuration
 
-Configuration is strict JSON. YAML, unknown fields, duplicate fields, and
-trailing JSON values are rejected. Durations must be JSON strings such as
-`"50ms"` or `"2m"`. `${UPPERCASE_NAME}` is expanded inside string values after
-JSON parsing, so quotes, backslashes, or other characters in environment values
-cannot corrupt the document.
+
 
 Entry example:
 
@@ -94,30 +70,9 @@ For Shadowsocks and SOCKS outbounds, `udp_over_tcp` is accepted only as:
 {"enabled": true, "version": 2}
 ```
 
-The old `inbounds`, `route`, `sing_box`, `config_file`, `udp_transport`,
-`udp_datagram_max_age`, `udp_datagram_mtu`, `server_dial_socks5`, and
-`dial_socks5` fields are unknown and are rejected.
 
-## UDP behavior
+ UDP example:
 
-SOCKS5 UDP ASSOCIATE remains the client interface. The first client datagram
-selects the initial UoT destination, then the exit routes the packet connection
-through its embedded Router. Subsequent packets retain their own UoT
-destination.
-
-Each association has a bounded queue with a single writer. Existing frames are
-batched into one stream write without waiting to create a batch. Packets are
-dropped when a queue limit is reached or their maximum queue age expires.
-
-Destination resolution is cached per association. Pure IP destinations are
-validated once. Domain results are cached for `udp_resolve_cache_ttl`, and the
-private-address policy is applied to every resolved destination, including
-cached results and later UoT packets. An idle UoT frame preserves the outbound
-NAT mapping without relabeling keepalives as application payload.
-
-UDP is best effort. ubox does not retransmit UDP. A real symmetric NAT upstream
-cannot be made cone NAT by this software; use a fixed public UDP exit or relay
-when the application requires a stable public mapping.
 
 | Key | Default | Meaning |
 | --- | ---: | --- |
@@ -140,10 +95,6 @@ return-tunnel doctor -config /etc/ubox/return-tunnel.json
 return-tunnel run -config /etc/ubox/return-tunnel.json
 ```
 
-`check` validates strict JSON, role-specific fields, outbound declarations,
-tag references, outbound network capabilities, and starts the embedded
-sing-box runtime once for validation.
-
 ## Build
 
 ```sh
@@ -157,15 +108,6 @@ GOOS=linux GOARCH=arm64 go build -trimpath -o build/return-tunnel-linux-arm64 ./
 
 Set `TUNNEL_TOKEN` or the environment variable named by `token_env`.
 `peer_spki_pin` is the SHA-256 hex digest of the peer certificate's DER
-SubjectPublicKeyInfo. Do not commit credentials, tokens, certificates, or
-private keys.
+SubjectPublicKeyInfo.
 
 
-
-## Rollout
-
-Run the new binary and JSON config on alternate ports and systemd units first.
-Keep the previous binary and its configuration for rollback. During shadow
-testing, verify that the exit's `tunnel_outbound` reaches the entry and that a
-SOCKS5 UDP ASSOCIATE can exchange packets with a fixed echo server before
-switching the client's SOCKS port.
