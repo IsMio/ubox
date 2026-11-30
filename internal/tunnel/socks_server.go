@@ -45,9 +45,9 @@ func handleSOCKS(client net.Conn, session *tunnelSession, cfg Config) {
 		return
 	}
 	switch request[1] {
-	case cmdConnect:
+	case socksCmdConnect:
 		tcpSOCKS(client, session.mux, destination, cfg)
-	case cmdUDP:
+	case socksCmdUDP:
 		udpSOCKS(client, session.mux, cfg)
 	default:
 		_, _ = client.Write(socksErrorReply(7))

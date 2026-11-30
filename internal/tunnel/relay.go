@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	cmdConnect byte = 1
-	cmdUDP     byte = 2
+	cmdConnect      byte = 1
+	cmdUDP          byte = 2
+	socksCmdConnect byte = 1
+	socksCmdUDP     byte = 3
 )
 
 func bridge(left, right net.Conn) error {
