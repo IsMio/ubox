@@ -160,13 +160,7 @@ Set `TUNNEL_TOKEN` or the environment variable named by `token_env`.
 SubjectPublicKeyInfo. Do not commit credentials, tokens, certificates, or
 private keys.
 
-## Metrics
 
-When `metrics_listen` is set, Prometheus text is available at `/metrics` and a
-health response at `/healthz`. UDP metrics include active associations, packet
-and byte counters, queue depth and dwell, stream write-block time, resolution
-cache hits and misses, and drop reasons. Bind this listener to loopback unless
-a firewall restricts access.
 
 ## Rollout
 

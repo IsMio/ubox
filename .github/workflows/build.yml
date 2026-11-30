@@ -1,0 +1,81 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, runner: ubuntu-24.04 }
+          - { goos: linux, goarch: arm64, runner: ubuntu-24.04 }
+          - { goos: windows, goarch: amd64, runner: windows-2022 }
+          - { goos: windows, goarch: arm64, runner: windows-2022 }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        shell: pwsh
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          GOFLAGS: -trimpath -buildvcs=false
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GOAMD64 = 'v1'
+          $suffix = "$env:GOOS-$env:GOARCH"
+          $extension = if ($env:GOOS -eq 'windows') { '.exe' } else { '' }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -o "dist/return-tunnel-$suffix$extension" ./cmd/return-tunnel
+          tar -czf "dist/return-tunnel-$suffix.tar.gz" -C dist "return-tunnel-$suffix$extension"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: return-tunnel-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: return-tunnel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          make_latest: true
