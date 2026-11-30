@@ -2,11 +2,11 @@ package tunnel
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
-	"os"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -14,31 +14,41 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	singjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
 type singBoxRuntime struct {
-	instance       *box.Box
-	outbound       adapter.Outbound
-	tunnelOutbound adapter.Outbound
-	cancel         context.CancelFunc
-	timeout        time.Duration
+	instance            *box.Box
+	router              adapter.Router
+	applicationOutbound adapter.Outbound
+	tunnelOutbound      adapter.Outbound
+	cancel              context.CancelFunc
+	timeout             time.Duration
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func startSingBox(cfg Config, log *slog.Logger) (*singBoxRuntime, error) {
-	if cfg.SingBox == nil {
-		return nil, nil
-	}
-	ctx, cancel, options, err := prepareSingBoxOptions(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = include.Context(ctx)
+	outbounds, err := singjson.UnmarshalExtendedContext[[]option.Outbound](
+		ctx,
+		cfg.Outbounds,
+	)
 	if err != nil {
-		return nil, err
+		cancel()
+		return nil, fmt.Errorf("parse outbounds: %w", err)
 	}
-
+	options := option.Options{
+		Outbounds: outbounds,
+		Route: &option.RouteOptions{
+			Final: cfg.ApplicationOutbound,
+		},
+	}
 	instance, err := box.New(box.Options{Context: ctx, Options: options})
 	if err != nil {
 		cancel()
@@ -49,24 +59,31 @@ func startSingBox(cfg Config, log *slog.Logger) (*singBoxRuntime, error) {
 		cancel()
 		return nil, fmt.Errorf("start sing-box instance: %w", err)
 	}
-	defaultOutbound := instance.Outbound().Default()
-	if defaultOutbound == nil {
+	fail := func(err error) (*singBoxRuntime, error) {
 		_ = instance.Close()
 		cancel()
-		return nil, errors.New("sing-box has no default outbound")
+		return nil, err
 	}
-	tunnelOutbound := defaultOutbound
-	if tag := cfg.SingBox.TunnelOutbound; tag != "" {
-		var found bool
-		tunnelOutbound, found = instance.Outbound().Outbound(tag)
-		if !found || tunnelOutbound == nil {
-			_ = instance.Close()
-			cancel()
-			return nil, fmt.Errorf(
-				"sing_box.tunnel_outbound %q was not found",
-				tag,
-			)
-		}
+
+	applicationOutbound, found := instance.Outbound().Outbound(cfg.ApplicationOutbound)
+	if !found || applicationOutbound == nil {
+		return fail(fmt.Errorf("application_outbound %q was not found", cfg.ApplicationOutbound))
+	}
+	tunnelOutbound, found := instance.Outbound().Outbound(cfg.TunnelOutbound)
+	if !found || tunnelOutbound == nil {
+		return fail(fmt.Errorf("tunnel_outbound %q was not found", cfg.TunnelOutbound))
+	}
+	if !common.Contains(applicationOutbound.Network(), N.NetworkUDP) {
+		return fail(fmt.Errorf(
+			"application_outbound %q does not support UDP",
+			cfg.ApplicationOutbound,
+		))
+	}
+	if !common.Contains(tunnelOutbound.Network(), N.NetworkTCP) {
+		return fail(fmt.Errorf(
+			"tunnel_outbound %q does not support TCP",
+			cfg.TunnelOutbound,
+		))
 	}
 
 	timeout := time.Duration(cfg.ConnectTimeout)
@@ -75,58 +92,32 @@ func startSingBox(cfg Config, log *slog.Logger) (*singBoxRuntime, error) {
 	}
 	log.Info(
 		"sing-box exit runtime started",
-		"config_file", cfg.SingBox.ConfigFile,
-		"application_outbound", defaultOutbound.Tag(),
-		"tunnel_outbound", tunnelOutbound.Tag(),
+		"application_outbound", cfg.ApplicationOutbound,
+		"tunnel_outbound", cfg.TunnelOutbound,
+		"route", "program-owned",
 	)
 	return &singBoxRuntime{
-		instance:       instance,
-		outbound:       defaultOutbound,
-		tunnelOutbound: tunnelOutbound,
-		cancel:         cancel,
-		timeout:        timeout,
+		instance:            instance,
+		router:              instance.Router(),
+		applicationOutbound: applicationOutbound,
+		tunnelOutbound:      tunnelOutbound,
+		cancel:              cancel,
+		timeout:             timeout,
 	}, nil
 }
 
 func ValidateSingBoxConfig(cfg Config) error {
-	if cfg.SingBox == nil {
+	if cfg.Role != "exit" {
 		return nil
 	}
-	_, cancel, _, err := prepareSingBoxOptions(cfg)
-	cancel()
-	return err
-}
-
-func prepareSingBoxOptions(
-	cfg Config,
-) (context.Context, context.CancelFunc, option.Options, error) {
-	content, err := os.ReadFile(cfg.SingBox.ConfigFile)
+	runtime, err := startSingBox(
+		cfg,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
 	if err != nil {
-		return nil, nil, option.Options{}, fmt.Errorf(
-			"read sing_box.config_file %q: %w",
-			cfg.SingBox.ConfigFile,
-			err,
-		)
+		return err
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	ctx = include.Context(ctx)
-	options, err := singjson.UnmarshalExtendedContext[option.Options](ctx, content)
-	if err != nil {
-		cancel()
-		return nil, nil, option.Options{}, fmt.Errorf(
-			"parse sing_box.config_file %q: %w",
-			cfg.SingBox.ConfigFile,
-			err,
-		)
-	}
-	if len(options.Inbounds) != 0 {
-		cancel()
-		return nil, nil, option.Options{}, errors.New(
-			"sing_box.config_file must not define inbounds",
-		)
-	}
-	return ctx, cancel, options, nil
+	return runtime.Close()
 }
 
 func (s *singBoxRuntime) Close() error {
@@ -137,20 +128,8 @@ func (s *singBoxRuntime) Close() error {
 	return s.closeErr
 }
 
-func (s *singBoxRuntime) dialTCP(ctx context.Context, destination target) (net.Conn, error) {
-	return s.dialOutboundTCP(ctx, s.outbound, destination)
-}
-
 func (s *singBoxRuntime) dialTunnelTCP(
 	ctx context.Context,
-	destination target,
-) (net.Conn, error) {
-	return s.dialOutboundTCP(ctx, s.tunnelOutbound, destination)
-}
-
-func (s *singBoxRuntime) dialOutboundTCP(
-	ctx context.Context,
-	outbound adapter.Outbound,
 	destination target,
 ) (net.Conn, error) {
 	address, err := singBoxDestination(destination)
@@ -159,7 +138,49 @@ func (s *singBoxRuntime) dialOutboundTCP(
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	return outbound.DialContext(ctx, N.NetworkTCP, address)
+	return s.tunnelOutbound.DialContext(ctx, N.NetworkTCP, address)
+}
+
+func (s *singBoxRuntime) routeTCP(
+	ctx context.Context,
+	conn net.Conn,
+	destination target,
+	destinationAddresses []netip.Addr,
+	onClose N.CloseHandlerFunc,
+) error {
+	address, err := singBoxDestination(destination)
+	if err != nil {
+		return err
+	}
+	s.router.RouteConnectionEx(ctx, conn, adapter.InboundContext{
+		Inbound:              "ubox",
+		InboundType:          "ubox",
+		Network:              N.NetworkTCP,
+		Destination:          address,
+		DestinationAddresses: destinationAddresses,
+	}, onClose)
+	return nil
+}
+
+func (s *singBoxRuntime) routeUDP(
+	ctx context.Context,
+	conn N.PacketConn,
+	destination target,
+	destinationAddresses []netip.Addr,
+	onClose N.CloseHandlerFunc,
+) error {
+	address, err := singBoxDestination(destination)
+	if err != nil {
+		return err
+	}
+	s.router.RoutePacketConnectionEx(ctx, conn, adapter.InboundContext{
+		Inbound:              "ubox",
+		InboundType:          "ubox",
+		Network:              N.NetworkUDP,
+		Destination:          address,
+		DestinationAddresses: destinationAddresses,
+	}, onClose)
+	return nil
 }
 
 func singBoxDestination(destination target) (M.Socksaddr, error) {
@@ -174,175 +195,10 @@ func singBoxDestination(destination target) (M.Socksaddr, error) {
 	return address, nil
 }
 
-type singBoxUDPTransport struct {
-	runtime  *singBoxRuntime
-	outbound adapter.Outbound
-	resolver *udpTargetResolver
-
-	initMu sync.Mutex
-	mu     sync.Mutex
-	conn   net.PacketConn
-
-	deadline time.Time
-	closed   bool
-	ready    chan struct{}
-	readyOne sync.Once
-	closeOne sync.Once
-	closeCh  chan struct{}
-}
-
-func newSingBoxUDPTransport(
-	runtime *singBoxRuntime,
-	outbound adapter.Outbound,
-	denyPrivate bool,
-	resolveCacheTTL time.Duration,
-	initial *target,
-) (exitUDPTransport, error) {
-	transport := &singBoxUDPTransport{
-		runtime:  runtime,
-		outbound: outbound,
-		resolver: newUDPTargetResolver(denyPrivate, resolveCacheTTL),
-		ready:    make(chan struct{}),
-		closeCh:  make(chan struct{}),
-	}
-	if initial != nil {
-		if err := transport.ensure(*initial); err != nil {
-			_ = transport.Close()
-			return nil, err
-		}
-	}
-	return transport, nil
-}
-
-func (t *singBoxUDPTransport) Send(destination target, payload []byte) error {
-	if err := t.ensure(destination); err != nil {
-		return err
-	}
-	t.mu.Lock()
-	conn := t.conn
-	t.mu.Unlock()
-	if conn == nil {
-		return net.ErrClosed
-	}
-	resolved, err := t.resolver.resolve(destination)
+func targetAddress(destination target) []netip.Addr {
+	address, err := netip.ParseAddr(destination.Host)
 	if err != nil {
-		return err
-	}
-	address, err := singBoxDestination(resolved)
-	if err != nil {
-		return err
-	}
-	_, err = conn.WriteTo(payload, address.UDPAddr())
-	return err
-}
-
-func (t *singBoxUDPTransport) ensure(destination target) error {
-	resolved, err := t.resolver.resolve(destination)
-	if err != nil {
-		return err
-	}
-	address, err := singBoxDestination(resolved)
-	if err != nil {
-		return err
-	}
-
-	t.initMu.Lock()
-	defer t.initMu.Unlock()
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return net.ErrClosed
-	}
-	if t.conn != nil {
-		t.mu.Unlock()
 		return nil
 	}
-	t.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), t.runtime.timeout)
-	conn, err := t.outbound.ListenPacket(ctx, address)
-	cancel()
-	if err != nil {
-		return err
-	}
-
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		_ = conn.Close()
-		return net.ErrClosed
-	}
-	t.conn = conn
-	deadline := t.deadline
-	t.mu.Unlock()
-	if !deadline.IsZero() {
-		if err = conn.SetReadDeadline(deadline); err != nil {
-			_ = t.Close()
-			return err
-		}
-	}
-	t.readyOne.Do(func() { close(t.ready) })
-	return nil
-}
-
-func (t *singBoxUDPTransport) Receive(buf []byte) (target, int, error) {
-	select {
-	case <-t.ready:
-	case <-t.closeCh:
-		return target{}, 0, net.ErrClosed
-	}
-	t.mu.Lock()
-	conn := t.conn
-	t.mu.Unlock()
-	if conn == nil {
-		return target{}, 0, net.ErrClosed
-	}
-	n, source, err := conn.ReadFrom(buf)
-	if err != nil {
-		return target{}, 0, err
-	}
-	destination, err := targetFromNetAddr(source)
-	if err != nil {
-		return target{}, 0, err
-	}
-	return destination, n, nil
-}
-
-func targetFromNetAddr(address net.Addr) (target, error) {
-	source := M.SocksaddrFromNet(address)
-	if !source.IsValid() {
-		return target{}, fmt.Errorf("invalid UDP source address %q", address)
-	}
-	host := source.AddrString()
-	if source.Addr.IsValid() {
-		host = source.Addr.Unmap().String()
-	}
-	return target{Host: host, Port: source.Port}, nil
-}
-
-func (t *singBoxUDPTransport) SetReadDeadline(deadline time.Time) error {
-	t.mu.Lock()
-	t.deadline = deadline
-	conn := t.conn
-	t.mu.Unlock()
-	if conn == nil {
-		return nil
-	}
-	return conn.SetReadDeadline(deadline)
-}
-
-func (t *singBoxUDPTransport) Close() error {
-	var err error
-	t.closeOne.Do(func() {
-		t.mu.Lock()
-		t.closed = true
-		conn := t.conn
-		t.conn = nil
-		t.mu.Unlock()
-		close(t.closeCh)
-		if conn != nil {
-			err = conn.Close()
-		}
-	})
-	return err
+	return []netip.Addr{address.Unmap()}
 }

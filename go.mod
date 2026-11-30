@@ -6,7 +6,6 @@ require (
 	github.com/hashicorp/yamux v0.1.2
 	github.com/sagernet/sing v0.9.7-0.20260929150544-0ad23b637bd4
 	github.com/sagernet/sing-box v1.14.3
-	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

@@ -3,146 +3,86 @@ package tunnel
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/hashicorp/yamux"
 	"io"
-	"log/slog"
 	"net"
 )
 
 const (
-	cmdConnect  byte = 1
-	cmdUDP      byte = 2
-	cmdPing     byte = 3
-	maxDatagram      = 65507
+	cmdConnect byte = 1
+	cmdUDP     byte = 2
 )
 
-func serveMux(m *yamux.Session, proxy string, cfg Config, log *slog.Logger) {
-	var sem = make(chan struct{}, cfg.MaxStreams)
-	for {
-		st, e := m.AcceptStream()
-		if e != nil {
-			return
-		}
-		select {
-		case sem <- struct{}{}:
-			go func() {
-				defer func() { <-sem; st.Close() }()
-				if e := handleStream(st, proxy, cfg); e != nil {
-					log.Debug("stream ended", "error", e)
-				}
-			}()
-		default:
-			st.Close()
-		}
-	}
-}
-func handleStream(st net.Conn, proxy string, cfg Config) error {
-	var h [4]byte
-	if _, e := io.ReadFull(st, h[:]); e != nil {
-		return e
-	}
-	if h[0] != 1 {
-		return errors.New("unsupported stream version")
-	}
-	switch h[1] {
-	case cmdConnect:
-		t, e := readTarget(st)
-		if e != nil {
-			return e
-		}
-		if cfg.DenyPrivate {
-			if _, e := resolveAllowed(t.Host); e != nil {
-				st.Write([]byte{1})
-				return e
-			}
-		}
-		out, e := socksDial(proxy, t)
-		if e != nil {
-			st.Write([]byte{1})
-			return e
-		}
-		defer out.Close()
-		if _, e = st.Write([]byte{0}); e != nil {
-			return e
-		}
-		return bridge(st, out)
-	case cmdUDP:
-		return udpExit(st, cfg, nil)
-	default:
-		return errors.New("unknown stream command")
-	}
-}
-func bridge(a, b net.Conn) error {
+func bridge(left, right net.Conn) error {
 	done := make(chan error, 2)
-	copyHalf := func(dst, src net.Conn) {
-		_, e := io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+	copyHalf := func(destination, source net.Conn) {
+		_, err := io.Copy(destination, source)
+		if closeWriter, ok := destination.(interface{ CloseWrite() error }); ok {
+			_ = closeWriter.CloseWrite()
 		} else {
-			_ = dst.Close()
+			_ = destination.Close()
 		}
-		done <- e
+		done <- err
 	}
-	go copyHalf(a, b)
-	go copyHalf(b, a)
-	e1 := <-done
-	e2 := <-done
-	if e1 != nil {
-		return e1
+	go copyHalf(left, right)
+	go copyHalf(right, left)
+	firstErr := <-done
+	secondErr := <-done
+	if firstErr != nil {
+		return firstErr
 	}
-	return e2
+	return secondErr
 }
-func parseSocksDatagram(b []byte) (target, int, error) {
-	if len(b) < 4 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
+
+func parseSocksDatagram(payload []byte) (target, int, error) {
+	if len(payload) < 4 || payload[0] != 0 || payload[1] != 0 || payload[2] != 0 {
 		return target{}, 0, errors.New("bad SOCKS UDP header")
 	}
-	r := &sliceReader{b: b[3:]}
-	t, e := readTarget(r)
-	if e != nil {
-		return t, 0, e
+	reader := &sliceReader{payload: payload[3:]}
+	destination, err := readTarget(reader)
+	if err != nil {
+		return destination, 0, err
 	}
-	return t, 3 + r.i, nil
+	return destination, 3 + reader.offset, nil
 }
 
 type sliceReader struct {
-	b []byte
-	i int
+	payload []byte
+	offset  int
 }
 
-func (r *sliceReader) Read(p []byte) (int, error) {
-	if r.i >= len(r.b) {
+func (r *sliceReader) Read(payload []byte) (int, error) {
+	if r.offset >= len(r.payload) {
 		return 0, io.EOF
 	}
-	n := copy(p, r.b[r.i:])
-	r.i += n
+	n := copy(payload, r.payload[r.offset:])
+	r.offset += n
 	return n, nil
 }
-func appendSocksAddr(b []byte, t target) []byte {
-	ip := net.ParseIP(t.Host)
+
+func appendSocksAddr(payload []byte, destination target) []byte {
+	ip := net.ParseIP(destination.Host)
 	if ip == nil {
-		b = append(b, 3, byte(len(t.Host)))
-		b = append(b, t.Host...)
-	} else if v := ip.To4(); v != nil {
-		b = append(b, 1)
-		b = append(b, v...)
+		payload = append(payload, 3, byte(len(destination.Host)))
+		payload = append(payload, destination.Host...)
+	} else if ipv4 := ip.To4(); ipv4 != nil {
+		payload = append(payload, 1)
+		payload = append(payload, ipv4...)
 	} else {
-		b = append(b, 4)
-		b = append(b, ip.To16()...)
+		payload = append(payload, 4)
+		payload = append(payload, ip.To16()...)
 	}
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], t.Port)
-	return append(b, p[:]...)
+	var port [2]byte
+	binary.BigEndian.PutUint16(port[:], destination.Port)
+	return append(payload, port[:]...)
 }
+
 func isDeniedTarget(host string) bool {
-	ips, e := net.LookupIP(host)
-	if e != nil {
+	ips, err := net.LookupIP(host)
+	if err != nil {
 		return true
 	}
 	for _, ip := range ips {
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return true
-		}
-		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		if deniedIP(ip) {
 			return true
 		}
 	}
@@ -157,24 +97,33 @@ func resolveAllowed(host string) ([]net.IP, error) {
 		}
 		return []net.IP{ip}, nil
 	}
-	ips, e := net.LookupIP(host)
-	if e != nil {
-		return nil, e
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return nil, err
 	}
 	if len(ips) == 0 {
 		return nil, errors.New("no addresses")
 	}
-	for _, v := range ips {
-		if deniedIP(v) {
+	for _, address := range ips {
+		if deniedIP(address) {
 			return nil, errors.New("destination denied")
 		}
 	}
 	return ips, nil
 }
+
 func deniedIP(ip net.IP) bool {
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+	if !ip.IsGlobalUnicast() ||
+		ip.IsPrivate() ||
+		ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() {
 		return true
 	}
-	v := ip.To4()
-	return v != nil && v[0] == 100 && v[1] >= 64 && v[1] <= 127
+	ipv4 := ip.To4()
+	return ipv4 != nil &&
+		ipv4[0] == 100 &&
+		ipv4[1] >= 64 &&
+		ipv4[1] <= 127
 }

@@ -6,192 +6,278 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"strconv"
+	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"github.com/sagernet/sing/common/uot"
 )
 
-func handleSOCKS(c net.Conn, session *tunnelSession, cfg Config, hub *nativeHub) {
-	var h [2]byte
-	if _, e := io.ReadFull(c, h[:]); e != nil || h[0] != 5 {
+func handleSOCKS(client net.Conn, session *tunnelSession, cfg Config) {
+	var header [2]byte
+	if _, err := io.ReadFull(client, header[:]); err != nil || header[0] != 5 {
 		return
 	}
-	methods := make([]byte, int(h[1]))
-	if _, e := io.ReadFull(c, methods); e != nil {
+	methods := make([]byte, int(header[1]))
+	if _, err := io.ReadFull(client, methods); err != nil {
 		return
 	}
-	ok := byte(255)
-	for _, v := range methods {
-		if v == 0 {
-			ok = 0
+	accepted := byte(255)
+	for _, method := range methods {
+		if method == 0 {
+			accepted = 0
 		}
 	}
-	c.Write([]byte{5, ok})
-	if ok != 0 {
+	if _, err := client.Write([]byte{5, accepted}); err != nil || accepted != 0 {
 		return
 	}
-	var req [3]byte
-	if _, e := io.ReadFull(c, req[:]); e != nil || req[0] != 5 {
+	var request [3]byte
+	if _, err := io.ReadFull(client, request[:]); err != nil || request[0] != 5 || request[2] != 0 {
 		return
 	}
-	var atyp [1]byte
-	if _, e := io.ReadFull(c, atyp[:]); e != nil {
+	var addressType [1]byte
+	if _, err := io.ReadFull(client, addressType[:]); err != nil {
 		return
 	}
-	t, e := readTargetATYP(c, atyp[0])
-	if e != nil {
+	destination, err := readTargetATYP(client, addressType[0])
+	if err != nil {
 		return
 	}
-	if req[1] == 1 {
-		tcpSOCKS(c, session.mux, t, cfg)
-		return
+	switch request[1] {
+	case cmdConnect:
+		tcpSOCKS(client, session.mux, destination, cfg)
+	case cmdUDP:
+		udpSOCKS(client, session.mux, cfg)
+	default:
+		_, _ = client.Write(socksErrorReply(7))
 	}
-	if req[1] == 3 {
-		udpSOCKS(c, session, cfg, hub)
-		return
-	}
-	c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 }
-func tcpSOCKS(c net.Conn, m *yamux.Session, t target, cfg Config) {
-	st, e := m.Open()
-	if e != nil {
+
+func tcpSOCKS(client net.Conn, muxSession *yamux.Session, destination target, cfg Config) {
+	stream, err := muxSession.Open()
+	if err != nil {
+		_, _ = client.Write(socksErrorReply(1))
 		return
 	}
-	defer st.Close()
-	st.SetDeadline(time.Now().Add(time.Duration(cfg.ConnectTimeout)))
-	if _, e = st.Write([]byte{1, cmdConnect, 0, 0}); e != nil {
+	defer stream.Close()
+	timeout := time.Duration(cfg.ConnectTimeout)
+	_ = stream.SetDeadline(time.Now().Add(timeout))
+	if _, err = stream.Write([]byte{1, cmdConnect, 0, 0}); err != nil {
 		return
 	}
-	if e = writeTarget(st, t); e != nil {
+	if err = writeTarget(stream, destination); err != nil {
 		return
 	}
 	var status [1]byte
-	if _, e = io.ReadFull(st, status[:]); e != nil {
+	if _, err = io.ReadFull(stream, status[:]); err != nil {
 		return
 	}
 	if status[0] != 0 {
-		c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+		_, _ = client.Write(socksErrorReply(5))
 		return
 	}
-	c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-	_ = st.SetDeadline(time.Time{})
-	_ = bridge(c, st)
-}
-func udpSOCKS(c net.Conn, session *tunnelSession, cfg Config, hub *nativeHub) {
-	u, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if e != nil {
-		c.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	defer u.Close()
-
-	if cfg.UDPTransport == "auto" && session.nativeUDPAvailable() {
-		st, err := session.mux.Open()
-		if err == nil {
-			native, nativeErr := tryNativeEntryAssociation(st, u, session, hub, cfg, func() error {
-				return writeUDPAssociateReply(c, u)
-			})
-			if native {
-				return
-			}
-			_ = st.Close()
-			session.disableNativeUDP()
-			if nativeErr != nil {
-				processUDPStats.recordDrop("native_fallback")
-			}
-		}
-	}
-
-	st, e := session.mux.Open()
-	if e != nil {
-		return
-	}
-	defer st.Close()
-	_ = st.SetWriteDeadline(time.Now().Add(time.Duration(cfg.ConnectTimeout)))
-	if _, e = st.Write([]byte{1, cmdUDP, 0, 0}); e != nil {
-		return
-	}
-	_ = st.SetWriteDeadline(time.Time{})
-	if e = writeUDPAssociateReply(c, u); e != nil {
-		return
-	}
-
-	if e := runEntryUDPAssociation(c, u, st, time.Duration(cfg.IdleTimeout), cfg); e != nil {
-		return
-	}
+	_, _ = client.Write(socksSuccessReply(nil))
+	_ = stream.SetDeadline(time.Time{})
+	_ = bridge(client, stream)
 }
 
-func writeUDPAssociateReply(c net.Conn, u *net.UDPConn) error {
-	a := u.LocalAddr().(*net.UDPAddr)
-	_, err := c.Write([]byte{
-		5, 0, 0, 1, 127, 0, 0, 1,
-		byte(a.Port >> 8), byte(a.Port),
-	})
+func udpSOCKS(client net.Conn, muxSession *yamux.Session, cfg Config) {
+	udpClient, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		_, _ = client.Write(socksErrorReply(1))
+		return
+	}
+	defer udpClient.Close()
+
+	stream, err := muxSession.Open()
+	if err != nil {
+		_, _ = client.Write(socksErrorReply(1))
+		return
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(time.Duration(cfg.ConnectTimeout)))
+	if _, err = stream.Write([]byte{1, cmdUDP, 0, 0}); err != nil {
+		return
+	}
+	request := uot.Request{
+		IsConnect:   false,
+		Destination: uot.RequestDestination(uot.Version),
+	}
+	if err = writeUOTRequest(stream, request); err != nil {
+		return
+	}
+	_ = stream.SetDeadline(time.Time{})
+	if err = writeUDPAssociateReply(client, udpClient); err != nil {
+		return
+	}
+	_ = runEntryUDPAssociation(
+		client,
+		udpClient,
+		stream,
+		time.Duration(cfg.IdleTimeout),
+		cfg,
+	)
+}
+
+func writeUOTRequest(writer io.Writer, request uot.Request) error {
+	buffer, err := uot.EncodeRequest(request)
+	if err != nil {
+		return err
+	}
+	defer buffer.Release()
+	return writeFull(writer, buffer.Bytes())
+}
+
+func writeUDPAssociateReply(client net.Conn, udpSocket *net.UDPConn) error {
+	address := udpSocket.LocalAddr().(*net.UDPAddr)
+	_, err := client.Write(socksSuccessReply(address))
 	return err
 }
 
-func handleExitStream(
-	st net.Conn,
-	cfg Config,
-	sb *singBoxRuntime,
-	codec *nativeDatagramCodec,
-	log *slog.Logger,
-) error {
-	var h [4]byte
-	if _, e := io.ReadFull(st, h[:]); e != nil {
-		return e
+func socksSuccessReply(address *net.UDPAddr) []byte {
+	if address == nil {
+		return []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
 	}
-	if h[0] != 1 && h[0] != 2 {
-		return errors.New("bad stream version")
+	ip := address.IP.To4()
+	if ip == nil {
+		ip = net.IPv4(127, 0, 0, 1).To4()
 	}
-	if h[1] == cmdUDP {
-		if h[0] == 2 && cfg.UDPTransport == "auto" {
-			return udpExitNative(st, cfg, sb, codec, log)
-		}
-		if h[0] == 2 {
-			_, _ = st.Write([]byte{1})
-			return errors.New("native UDP transport is disabled")
-		}
-		return udpExit(st, cfg, sb)
+	return []byte{
+		5, 0, 0, 1, ip[0], ip[1], ip[2], ip[3],
+		byte(address.Port >> 8), byte(address.Port),
 	}
-	if h[1] != cmdConnect {
-		return errors.New("unsupported exit stream command")
-	}
-	t, e := readTarget(st)
-	if e != nil {
-		return e
-	}
-	if cfg.DenyPrivate {
-		ips, e := resolveAllowed(t.Host)
-		if e != nil {
-			st.Write([]byte{1})
-			return e
-		}
-		t.Host = ips[0].String()
-	}
-	out, e := dialExitTarget(cfg, sb, t)
-	if e != nil {
-		st.Write([]byte{1})
-		return e
-	}
-	defer out.Close()
-	if _, e = st.Write([]byte{0}); e != nil {
-		return e
-	}
-	return bridge(st, out)
 }
 
-func dialExitTarget(cfg Config, sb *singBoxRuntime, t target) (net.Conn, error) {
-	if sb != nil {
-		return sb.dialTCP(context.Background(), t)
+func socksErrorReply(code byte) []byte {
+	return []byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}
+}
+
+func handleExitStream(
+	stream net.Conn,
+	cfg Config,
+	singBox *singBoxRuntime,
+	log *slog.Logger,
+) error {
+	var header [4]byte
+	if _, err := io.ReadFull(stream, header[:]); err != nil {
+		return err
 	}
-	if cfg.DialSOCKS5 != "" {
-		return socksDialTimeout(cfg.DialSOCKS5, t, time.Duration(cfg.ConnectTimeout))
+	if header[0] != 1 || header[2] != 0 || header[3] != 0 {
+		return errors.New("bad stream header")
 	}
-	return net.DialTimeout(
-		"tcp",
-		net.JoinHostPort(t.Host, strconv.Itoa(int(t.Port))),
-		time.Duration(cfg.ConnectTimeout),
-	)
+	switch header[1] {
+	case cmdConnect:
+		destination, err := readTarget(stream)
+		if err != nil {
+			return err
+		}
+		return handleExitTCP(stream, destination, cfg, singBox)
+	case cmdUDP:
+		return udpExit(stream, cfg, singBox, log)
+	default:
+		return errors.New("unsupported exit stream command")
+	}
+}
+
+func handleExitTCP(
+	stream net.Conn,
+	destination target,
+	cfg Config,
+	singBox *singBoxRuntime,
+) error {
+	var destinationAddresses []netip.Addr
+	if cfg.DenyPrivate {
+		addresses, err := resolveAllowed(destination.Host)
+		if err != nil {
+			_, _ = stream.Write([]byte{1})
+			return err
+		}
+		destinationAddresses = make([]netip.Addr, 0, len(addresses))
+		for _, address := range addresses {
+			parsed, ok := netip.AddrFromSlice(address)
+			if !ok {
+				continue
+			}
+			destinationAddresses = append(destinationAddresses, parsed.Unmap())
+		}
+	}
+
+	result := newRouteResult()
+	routed := &tcpRoutingConn{Conn: stream, result: result}
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	onClose := func(error) {
+		doneOnce.Do(func() { close(done) })
+	}
+	if err := singBox.routeTCP(
+		context.Background(),
+		routed,
+		destination,
+		destinationAddresses,
+		onClose,
+	); err != nil {
+		_, _ = stream.Write([]byte{1})
+		return err
+	}
+	if err := result.wait(time.Duration(cfg.ConnectTimeout)); err != nil {
+		_, _ = stream.Write([]byte{1})
+		return err
+	}
+	if _, err := stream.Write([]byte{0}); err != nil {
+		return err
+	}
+	<-done
+	return nil
+}
+
+type routeResult struct {
+	once   sync.Once
+	result chan error
+}
+
+func newRouteResult() *routeResult {
+	return &routeResult{result: make(chan error, 1)}
+}
+
+func (r *routeResult) success() {
+	r.once.Do(func() { r.result <- nil })
+}
+
+func (r *routeResult) failure(err error) {
+	r.once.Do(func() {
+		if err == nil {
+			err = errors.New("route handshake failed")
+		}
+		r.result <- err
+	})
+}
+
+func (r *routeResult) wait(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-r.result:
+		return err
+	case <-timer.C:
+		return errors.New("route handshake timed out")
+	}
+}
+
+type tcpRoutingConn struct {
+	net.Conn
+	result *routeResult
+}
+
+func (c *tcpRoutingConn) ConnHandshakeSuccess(net.Conn) error {
+	c.result.success()
+	return nil
+}
+
+func (c *tcpRoutingConn) HandshakeFailure(err error) error {
+	c.result.failure(err)
+	return nil
 }

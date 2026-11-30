@@ -1,12 +1,18 @@
 package tunnel
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/uot"
 )
 
 type udpActivity struct {
@@ -16,9 +22,9 @@ type udpActivity struct {
 	hasLast  bool
 }
 
-func (a *udpActivity) note(dst target, now time.Time) {
+func (a *udpActivity) note(destination target, now time.Time) {
 	a.mu.Lock()
-	a.last = dst
+	a.last = destination
 	a.lastSeen = now
 	a.hasLast = true
 	a.mu.Unlock()
@@ -32,152 +38,6 @@ func (a *udpActivity) due(now time.Time, idle time.Duration) (target, bool) {
 	}
 	a.lastSeen = now
 	return a.last, true
-}
-
-type queuedExitDatagram struct {
-	dst     target
-	payload []byte
-	queued  time.Time
-}
-
-type exitUDPSendQueue struct {
-	send       func(target, []byte) error
-	maxPackets int
-	maxBytes   int
-	maxAge     time.Duration
-
-	mu     sync.Mutex
-	cond   *sync.Cond
-	items  []queuedExitDatagram
-	bytes  int
-	closed bool
-	done   chan error
-}
-
-func newExitUDPSendQueue(cfg Config, send func(target, []byte) error) *exitUDPSendQueue {
-	q := &exitUDPSendQueue{
-		send:       send,
-		maxPackets: cfg.UDPQueuePackets,
-		maxBytes:   cfg.UDPQueueBytes,
-		maxAge:     time.Duration(cfg.UDPMaxQueueAge),
-		done:       make(chan error, 1),
-	}
-	if q.maxPackets <= 0 {
-		q.maxPackets = 32
-	}
-	if q.maxBytes <= 0 {
-		q.maxBytes = 64 * 1024
-	}
-	if q.maxAge <= 0 {
-		q.maxAge = 50 * time.Millisecond
-	}
-	q.cond = sync.NewCond(&q.mu)
-	go q.run()
-	return q
-}
-
-func (q *exitUDPSendQueue) enqueue(dst target, payload []byte) error {
-	item := queuedExitDatagram{
-		dst:     dst,
-		payload: append([]byte(nil), payload...),
-		queued:  time.Now(),
-	}
-	q.mu.Lock()
-	if q.closed {
-		q.mu.Unlock()
-		return io.ErrClosedPipe
-	}
-	q.expireLocked(item.queued)
-	for len(q.items) >= q.maxPackets {
-		q.dropOldestLocked("exit_queue_full")
-	}
-	for q.bytes+len(item.payload) > q.maxBytes && len(q.items) > 0 {
-		q.dropOldestLocked("exit_queue_bytes")
-	}
-	if len(item.payload) > q.maxBytes {
-		q.mu.Unlock()
-		processUDPStats.recordDrop("exit_packet_too_large")
-		return nil
-	}
-	q.items = append(q.items, item)
-	q.bytes += len(item.payload)
-	processUDPStats.queueDepth.Add(1)
-	q.cond.Signal()
-	q.mu.Unlock()
-	return nil
-}
-
-func (q *exitUDPSendQueue) expireLocked(now time.Time) {
-	for len(q.items) > 0 && now.Sub(q.items[0].queued) > q.maxAge {
-		q.dropOldestLocked("exit_expired")
-	}
-}
-
-func (q *exitUDPSendQueue) dropOldestLocked(reason string) {
-	item := q.items[0]
-	copy(q.items, q.items[1:])
-	q.items = q.items[:len(q.items)-1]
-	q.bytes -= len(item.payload)
-	processUDPStats.queueDepth.Add(-1)
-	processUDPStats.recordDrop(reason)
-}
-
-func (q *exitUDPSendQueue) run() {
-	for {
-		q.mu.Lock()
-		for len(q.items) == 0 && !q.closed {
-			q.cond.Wait()
-		}
-		if q.closed {
-			q.releaseAllLocked()
-			q.mu.Unlock()
-			q.done <- nil
-			return
-		}
-		q.expireLocked(time.Now())
-		if len(q.items) == 0 {
-			q.mu.Unlock()
-			continue
-		}
-		item := q.items[0]
-		copy(q.items, q.items[1:])
-		q.items = q.items[:len(q.items)-1]
-		q.bytes -= len(item.payload)
-		processUDPStats.queueDepth.Add(-1)
-		processUDPStats.queueDwell.observe(time.Since(item.queued).Seconds())
-		q.mu.Unlock()
-
-		started := time.Now()
-		err := q.send(item.dst, item.payload)
-		processUDPStats.writeBlock.observe(time.Since(started).Seconds())
-		if err != nil {
-			q.mu.Lock()
-			q.closed = true
-			q.releaseAllLocked()
-			q.mu.Unlock()
-			q.done <- err
-			return
-		}
-	}
-}
-
-func (q *exitUDPSendQueue) releaseAllLocked() {
-	if len(q.items) > 0 {
-		processUDPStats.queueDepth.Add(-int64(len(q.items)))
-	}
-	q.items = nil
-	q.bytes = 0
-}
-
-func (q *exitUDPSendQueue) Close() {
-	q.mu.Lock()
-	q.closed = true
-	q.cond.Broadcast()
-	q.mu.Unlock()
-}
-
-func (q *exitUDPSendQueue) Done() <-chan error {
-	return q.done
 }
 
 func runEntryUDPAssociation(
@@ -200,113 +60,34 @@ func runEntryUDPAssociation(
 	}
 	extendDeadline()
 
-	result := make(chan error, 4)
-	stop := func(err error) {
-		if err == nil {
-			err = io.EOF
-		}
-		select {
-		case result <- err:
-		default:
-		}
-	}
-
-	out := newUDPFrameQueue(cfg, stream, udpEntryToExit)
-	defer out.Close()
-	go func() { stop(<-out.Done()) }()
-
-	go func() {
-		var one [1]byte
-		_, err := control.Read(one[:])
-		stop(err)
-	}()
-
-	var peerMu sync.Mutex
-	var peer *net.UDPAddr
-	go func() {
-		buf := make([]byte, maxUDPFrame)
-		for {
-			n, source, err := client.ReadFromUDP(buf)
-			if err != nil {
-				stop(err)
-				return
-			}
-			extendDeadline()
-			if _, _, err := parseSocksDatagram(buf[:n]); err != nil {
-				processUDPStats.recordDrop("invalid_socks")
-				continue
-			}
-			peerMu.Lock()
-			peer = &net.UDPAddr{IP: append(net.IP(nil), source.IP...), Port: source.Port, Zone: source.Zone}
-			peerMu.Unlock()
-			if err := out.enqueue(buf[:n]); err != nil {
-				stop(err)
-				return
-			}
-		}
-	}()
-
-	go func() {
-		buf := make([]byte, maxUDPFrame)
-		reply := make([]byte, 0, maxUDPFrame)
-		for {
-			frame, err := readUDPFrameInto(stream, buf)
-			if err != nil {
-				stop(err)
-				return
-			}
-			extendDeadline()
-			source, offset, err := parseSocksDatagram(frame)
-			if err != nil {
-				processUDPStats.recordDrop("invalid_socks")
-				continue
-			}
-			if offset == len(frame) {
-				// An empty payload is the exit's NAT keepalive response.
-				continue
-			}
-			peerMu.Lock()
-			destination := peer
-			peerMu.Unlock()
-			if destination == nil {
-				continue
-			}
-			reply = reply[:0]
-			reply = append(reply, 0, 0, 0)
-			reply = appendSocksAddr(reply, source)
-			reply = append(reply, frame[offset:]...)
-			if _, err := client.WriteToUDP(reply, destination); err != nil {
-				processUDPStats.recordDrop("client_write")
-			}
-		}
-	}()
-
-	err := <-result
-	_ = client.Close()
-	_ = stream.Close()
-	return err
-}
-
-func udpExit(stream net.Conn, cfg Config, sb *singBoxRuntime) error {
-	transport, err := newExitUDPTransport(cfg, sb)
+	firstBuffer := make([]byte, maxUDPFrame)
+	firstLength, peer, err := client.ReadFromUDP(firstBuffer)
 	if err != nil {
 		return err
 	}
-	defer transport.Close()
-	processUDPStats.activeAssociations.Add(1)
-	defer processUDPStats.activeAssociations.Add(-1)
-
-	idleTimeout := time.Duration(cfg.IdleTimeout)
-	if idleTimeout <= 0 {
-		idleTimeout = 120 * time.Second
+	firstDestination, offset, err := parseSocksDatagram(firstBuffer[:firstLength])
+	if err != nil {
+		return err
 	}
-	extendDeadline := func() {
-		deadline := time.Now().Add(idleTimeout)
-		_ = stream.SetReadDeadline(deadline)
-		_ = transport.SetReadDeadline(deadline)
+	firstFrame, err := marshalUOTFrame(firstDestination, firstBuffer[offset:firstLength])
+	if err != nil {
+		return err
 	}
-	extendDeadline()
+	if err = writeFull(stream, firstFrame); err != nil {
+		return err
+	}
+	var status [1]byte
+	if _, err = io.ReadFull(stream, status[:]); err != nil {
+		return err
+	}
+	if status[0] != 0 {
+		return errors.New("exit UDP route failed")
+	}
+	processUDPStats.packetsEntry.Add(1)
+	processUDPStats.bytesEntry.Add(uint64(len(firstFrame)))
 
+	out := newUDPFrameQueue(cfg, stream, udpEntryToExit)
+	defer out.Close()
 	result := make(chan error, 4)
 	stop := func(err error) {
 		if err == nil {
@@ -317,27 +98,57 @@ func udpExit(stream net.Conn, cfg Config, sb *singBoxRuntime) error {
 		default:
 		}
 	}
+	go func() {
+		stop(<-out.Done())
+	}()
+	go func() {
+		var one [1]byte
+		_, readErr := control.Read(one[:])
+		stop(readErr)
+	}()
 
-	out := newUDPFrameQueue(cfg, stream, udpExitToEntry)
-	defer out.Close()
-	go func() { stop(<-out.Done()) }()
-
+	var peerMu sync.Mutex
+	currentPeer := peer
 	activity := &udpActivity{}
-	toTarget := newExitUDPSendQueue(cfg, func(dst target, payload []byte) error {
-		activity.note(dst, time.Now())
-		return transport.Send(dst, payload)
-	})
-	defer toTarget.Close()
-	go func() { stop(<-toTarget.Done()) }()
+	activity.note(firstDestination, time.Now())
+	go func() {
+		buffer := make([]byte, maxUDPFrame)
+		for {
+			length, source, readErr := client.ReadFromUDP(buffer)
+			if readErr != nil {
+				stop(readErr)
+				return
+			}
+			extendDeadline()
+			destination, payloadOffset, parseErr := parseSocksDatagram(buffer[:length])
+			if parseErr != nil {
+				processUDPStats.recordDrop("invalid_socks")
+				continue
+			}
+			peerMu.Lock()
+			currentPeer = &net.UDPAddr{
+				IP:   append(net.IP(nil), source.IP...),
+				Port: source.Port,
+				Zone: source.Zone,
+			}
+			peerMu.Unlock()
+			activity.note(destination, time.Now())
+			frame, frameErr := marshalUOTFrame(destination, buffer[payloadOffset:length])
+			if frameErr != nil {
+				processUDPStats.recordDrop("invalid_frame")
+				continue
+			}
+			if enqueueErr := out.enqueue(frame); enqueueErr != nil {
+				stop(enqueueErr)
+				return
+			}
+		}
+	}()
 
 	stopKeepAlive := make(chan struct{})
 	defer close(stopKeepAlive)
-	keepAlive := time.Duration(cfg.UDPKeepAlive)
-	if keepAlive <= 0 {
-		keepAlive = 20 * time.Second
-	}
 	go func() {
-		interval := keepAlive / 2
+		interval := time.Duration(cfg.UDPKeepAlive) / 2
 		if interval < 100*time.Millisecond {
 			interval = 100 * time.Millisecond
 		}
@@ -346,11 +157,15 @@ func udpExit(stream net.Conn, cfg Config, sb *singBoxRuntime) error {
 		for {
 			select {
 			case <-ticker.C:
-				dst, ok := activity.due(time.Now(), keepAlive)
-				if !ok {
+				destination, found := activity.due(
+					time.Now(),
+					time.Duration(cfg.UDPKeepAlive),
+				)
+				if !found {
 					continue
 				}
-				if err := transport.Send(dst, nil); err != nil {
+				frame, frameErr := marshalUOTFrame(destination, nil)
+				if frameErr != nil || out.enqueue(frame) != nil {
 					processUDPStats.recordDrop("keepalive_failed")
 				}
 			case <-stopKeepAlive:
@@ -360,262 +175,281 @@ func udpExit(stream net.Conn, cfg Config, sb *singBoxRuntime) error {
 	}()
 
 	go func() {
-		buf := make([]byte, maxUDPFrame)
+		readBuffer := make([]byte, maxUDPFrame)
+		reply := make([]byte, 0, maxUDPFrame+3+1+255+2)
 		for {
-			frame, err := readUDPFrameInto(stream, buf)
-			if err != nil {
-				stop(err)
+			source, payload, readErr := readUOTFrame(stream, readBuffer)
+			if readErr != nil {
+				stop(readErr)
 				return
 			}
 			extendDeadline()
-			dst, offset, err := parseSocksDatagram(frame)
-			if err != nil {
-				processUDPStats.recordDrop("invalid_socks")
+			if len(payload) == 0 {
 				continue
 			}
-			if err := toTarget.enqueue(dst, frame[offset:]); err != nil {
-				stop(err)
-				return
+			peerMu.Lock()
+			destination := currentPeer
+			peerMu.Unlock()
+			if destination == nil {
+				continue
 			}
-		}
-	}()
-
-	go func() {
-		readBuf := make([]byte, maxUDPFrame)
-		frameBuf := make([]byte, 0, maxUDPFrame)
-		for {
-			source, n, err := transport.Receive(readBuf)
-			if err != nil {
-				stop(err)
-				return
-			}
-			extendDeadline()
-			frameBuf = frameBuf[:0]
-			frameBuf = append(frameBuf, 0, 0, 0)
-			frameBuf = appendSocksAddr(frameBuf, source)
-			frameBuf = append(frameBuf, readBuf[:n]...)
-			if err := out.enqueue(frameBuf); err != nil {
-				stop(err)
-				return
+			reply = reply[:0]
+			reply = append(reply, 0, 0, 0)
+			reply = appendSocksAddr(reply, source)
+			reply = append(reply, payload...)
+			if _, writeErr := client.WriteToUDP(reply, destination); writeErr != nil {
+				processUDPStats.recordDrop("client_write")
 			}
 		}
 	}()
 
 	err = <-result
+	_ = client.Close()
 	_ = stream.Close()
-	_ = transport.Close()
 	return err
 }
 
-type exitUDPTransport interface {
-	Send(dst target, payload []byte) error
-	Receive(buf []byte) (target, int, error)
-	SetReadDeadline(deadline time.Time) error
-	Close() error
-}
-
-type directUDPTransport struct {
-	conn     *net.UDPConn
-	resolver *udpTargetResolver
-}
-
-func newExitUDPTransport(cfg Config, sb *singBoxRuntime) (exitUDPTransport, error) {
-	ttl := time.Duration(cfg.UDPResolveCacheTTL)
-	if sb != nil {
-		return newSingBoxUDPTransport(
-			sb,
-			sb.outbound,
-			cfg.DenyPrivate,
-			ttl,
-			nil,
-		)
-	}
-	if cfg.DialSOCKS5 != "" {
-		return newSocksUDPTransport(
-			cfg.DialSOCKS5,
-			time.Duration(cfg.ConnectTimeout),
-			cfg.DenyPrivate,
-			ttl,
-		)
-	}
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
-	if err != nil {
-		return nil, err
-	}
-	return &directUDPTransport{
-		conn:     conn,
-		resolver: newUDPTargetResolver(cfg.DenyPrivate, ttl),
-	}, nil
-}
-
-func newNativeCarrierTransport(cfg Config, sb *singBoxRuntime) (exitUDPTransport, error) {
-	ttl := time.Duration(cfg.UDPResolveCacheTTL)
-	if sb != nil {
-		server, err := udpAddressTarget(cfg.Server)
-		if err != nil {
-			return nil, err
-		}
-		return newSingBoxUDPTransport(
-			sb,
-			sb.tunnelOutbound,
-			false,
-			ttl,
-			&server,
-		)
-	}
-	if cfg.ServerDialSOCKS5 != "" {
-		// The tunnel server is operator configuration rather than a SOCKS
-		// destination, so deny_private only applies to exit traffic.
-		return newSocksUDPTransport(
-			cfg.ServerDialSOCKS5,
-			time.Duration(cfg.ConnectTimeout),
-			false,
-			ttl,
-		)
-	}
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
-	if err != nil {
-		return nil, err
-	}
-	return &directUDPTransport{
-		conn:     conn,
-		resolver: newUDPTargetResolver(false, ttl),
-	}, nil
-}
-
-func (t *directUDPTransport) Send(dst target, payload []byte) error {
-	resolved, err := t.resolver.resolve(dst)
+func udpExit(
+	stream net.Conn,
+	cfg Config,
+	singBox *singBoxRuntime,
+	_ *slog.Logger,
+) error {
+	request, err := uot.ReadRequest(stream)
 	if err != nil {
 		return err
 	}
-	addr := &net.UDPAddr{IP: net.ParseIP(resolved.Host), Port: int(resolved.Port)}
-	_, err = t.conn.WriteToUDP(payload, addr)
-	return err
-}
+	if request.IsConnect || request.Destination.Fqdn != uot.MagicAddress {
+		return errors.New("exit requires UoT v2 non-connect mode")
+	}
 
-func (t *directUDPTransport) Receive(buf []byte) (target, int, error) {
-	n, source, err := t.conn.ReadFromUDP(buf)
+	firstBuffer := make([]byte, maxUDPFrame)
+	firstDestination, firstPayload, err := readUOTFrame(stream, firstBuffer)
 	if err != nil {
-		return target{}, 0, err
+		return err
 	}
-	ip := source.IP
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	return target{Host: ip.String(), Port: uint16(source.Port)}, n, nil
-}
-
-func (t *directUDPTransport) SetReadDeadline(deadline time.Time) error {
-	return t.conn.SetReadDeadline(deadline)
-}
-
-func (t *directUDPTransport) Close() error {
-	return t.conn.Close()
-}
-
-type socksUDPTransport struct {
-	control  net.Conn
-	relay    *net.UDPConn
-	resolver *udpTargetResolver
-}
-
-func newSocksUDPTransport(
-	proxy string,
-	timeout time.Duration,
-	denyPrivate bool,
-	resolveCacheTTL time.Duration,
-) (*socksUDPTransport, error) {
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	control, err := net.DialTimeout("tcp", proxy, timeout)
-	if err != nil {
-		return nil, err
-	}
-	fail := func(err error) (*socksUDPTransport, error) {
-		_ = control.Close()
-		return nil, err
-	}
-	_ = control.SetDeadline(time.Now().Add(timeout))
-	if _, err = control.Write([]byte{5, 1, 0}); err != nil {
-		return fail(err)
-	}
-	var method [2]byte
-	if _, err = io.ReadFull(control, method[:]); err != nil {
-		return fail(err)
-	}
-	if method != [2]byte{5, 0} {
-		return fail(errors.New("SOCKS5 UDP proxy requires unsupported auth"))
-	}
-	if _, err = control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
-		return fail(err)
-	}
-	var header [4]byte
-	if _, err = io.ReadFull(control, header[:]); err != nil {
-		return fail(err)
-	}
-	if header[0] != 5 || header[1] != 0 || header[2] != 0 {
-		return fail(fmt.Errorf("SOCKS5 UDP ASSOCIATE failed: %d", header[1]))
-	}
-	relayAddress, err := readTargetATYP(control, header[3])
-	if err != nil {
-		return fail(err)
-	}
-	if relayAddress.Host == "0.0.0.0" || relayAddress.Host == "::" {
-		remote, ok := control.RemoteAddr().(*net.TCPAddr)
-		if !ok {
-			return fail(errors.New("invalid SOCKS5 relay address"))
-		}
-		relayAddress.Host = remote.IP.String()
-	}
-	udpAddress, err := net.ResolveUDPAddr(
-		"udp4",
-		net.JoinHostPort(relayAddress.Host, fmt.Sprint(relayAddress.Port)),
+	resolver := newUDPTargetResolver(
+		cfg.DenyPrivate,
+		time.Duration(cfg.UDPResolveCacheTTL),
 	)
+	resolvedFirst, err := resolver.resolve(firstDestination)
 	if err != nil {
-		return fail(err)
+		_, _ = stream.Write([]byte{1})
+		return err
 	}
-	relay, err := net.DialUDP("udp4", nil, udpAddress)
+	firstMappedDestination, err := singBoxDestination(firstDestination)
 	if err != nil {
-		return fail(err)
+		_, _ = stream.Write([]byte{1})
+		return err
 	}
-	_ = control.SetDeadline(time.Time{})
-	return &socksUDPTransport{
-		control:  control,
-		relay:    relay,
-		resolver: newUDPTargetResolver(denyPrivate, resolveCacheTTL),
-	}, nil
+
+	idleTimeout := time.Duration(cfg.IdleTimeout)
+	if idleTimeout <= 0 {
+		idleTimeout = 120 * time.Second
+	}
+	gate := newGateWriter(stream)
+	defer gate.open()
+	out := newUDPFrameQueue(cfg, gate, udpExitToEntry)
+	defer out.Close()
+	uotConn := uot.NewConn(stream, *request)
+	result := newRouteResult()
+	routed := &queuedUOTPacketConn{
+		conn:             uotConn,
+		queue:            out,
+		result:           result,
+		idleTimeout:      idleTimeout,
+		resolver:         resolver,
+		firstDestination: firstMappedDestination,
+		firstPayload:     append([]byte(nil), firstPayload...),
+		hasFirst:         true,
+	}
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	onClose := func(error) {
+		doneOnce.Do(func() { close(done) })
+	}
+
+	processUDPStats.activeAssociations.Add(1)
+	defer processUDPStats.activeAssociations.Add(-1)
+	if err = singBox.routeUDP(
+		context.Background(),
+		routed,
+		firstDestination,
+		targetAddress(resolvedFirst),
+		onClose,
+	); err != nil {
+		_, _ = stream.Write([]byte{1})
+		return err
+	}
+	if err = result.wait(time.Duration(cfg.ConnectTimeout)); err != nil {
+		_, _ = stream.Write([]byte{1})
+		return err
+	}
+	if _, err = stream.Write([]byte{0}); err != nil {
+		return err
+	}
+	gate.open()
+	go func() {
+		<-out.Done()
+		doneOnce.Do(func() { close(done) })
+	}()
+	<-done
+	_ = stream.Close()
+	return nil
 }
 
-func (t *socksUDPTransport) Send(dst target, payload []byte) error {
-	resolved, err := t.resolver.resolve(dst)
+type queuedUOTPacketConn struct {
+	conn        *uot.Conn
+	queue       *udpFrameQueue
+	result      *routeResult
+	idleTimeout time.Duration
+	resolver    *udpTargetResolver
+
+	firstMu          sync.Mutex
+	firstDestination M.Socksaddr
+	firstPayload     []byte
+	hasFirst         bool
+}
+
+func (c *queuedUOTPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	c.firstMu.Lock()
+	if c.hasFirst {
+		destination, err := c.resolve(c.firstDestination)
+		payload := c.firstPayload
+		c.firstPayload = nil
+		c.hasFirst = false
+		c.firstMu.Unlock()
+		if err != nil {
+			return M.Socksaddr{}, err
+		}
+		_, err = buffer.Write(payload)
+		return destination, err
+	}
+	c.firstMu.Unlock()
+	_ = c.conn.SetReadDeadline(time.Now().Add(c.idleTimeout))
+	destination, err := c.conn.ReadPacket(buffer)
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	return c.resolve(destination)
+}
+
+func (c *queuedUOTPacketConn) ReadFrom(payload []byte) (int, net.Addr, error) {
+	c.firstMu.Lock()
+	if c.hasFirst {
+		destination, resolveErr := c.resolve(c.firstDestination)
+		firstPayload := c.firstPayload
+		c.firstPayload = nil
+		c.hasFirst = false
+		c.firstMu.Unlock()
+		if resolveErr != nil {
+			return 0, nil, resolveErr
+		}
+		n := copy(payload, firstPayload)
+		if n != len(firstPayload) {
+			return n, nil, io.ErrShortBuffer
+		}
+		return n, destination.UDPAddr(), nil
+	}
+	c.firstMu.Unlock()
+	_ = c.conn.SetReadDeadline(time.Now().Add(c.idleTimeout))
+	n, address, err := c.conn.ReadFrom(payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	destination, err := c.resolve(M.SocksaddrFromNet(address))
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, destination.UDPAddr(), nil
+}
+
+func (c *queuedUOTPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	frame, err := marshalUOTFrame(targetFromSocksaddr(destination), buffer.Bytes())
 	if err != nil {
 		return err
 	}
-	frame := append([]byte{0, 0, 0}, appendSocksAddr(nil, resolved)...)
-	frame = append(frame, payload...)
-	_, err = t.relay.Write(frame)
-	return err
+	return c.queue.enqueue(frame)
 }
 
-func (t *socksUDPTransport) Receive(buf []byte) (target, int, error) {
-	n, err := t.relay.Read(buf)
+func (c *queuedUOTPacketConn) WriteTo(payload []byte, address net.Addr) (int, error) {
+	destination := M.SocksaddrFromNet(address)
+	frame, err := marshalUOTFrame(targetFromSocksaddr(destination), payload)
 	if err != nil {
-		return target{}, 0, err
+		return 0, err
 	}
-	source, offset, err := parseSocksDatagram(buf[:n])
+	if err = c.queue.enqueue(frame); err != nil {
+		return 0, err
+	}
+	return len(payload), nil
+}
+
+func (c *queuedUOTPacketConn) PacketConnHandshakeSuccess(net.PacketConn) error {
+	c.result.success()
+	return nil
+}
+
+func (c *queuedUOTPacketConn) resolve(destination M.Socksaddr) (M.Socksaddr, error) {
+	resolved, err := c.resolver.resolve(targetFromSocksaddr(destination))
 	if err != nil {
-		return target{}, 0, err
+		return M.Socksaddr{}, err
 	}
-	copy(buf, buf[offset:n])
-	return source, n - offset, nil
+	return singBoxDestination(resolved)
 }
 
-func (t *socksUDPTransport) SetReadDeadline(deadline time.Time) error {
-	return t.relay.SetReadDeadline(deadline)
+func (c *queuedUOTPacketConn) HandshakeFailure(err error) error {
+	c.result.failure(err)
+	return nil
 }
 
-func (t *socksUDPTransport) Close() error {
-	_ = t.relay.Close()
-	return t.control.Close()
+func (c *queuedUOTPacketConn) Close() error {
+	return c.conn.Close()
 }
+
+func (c *queuedUOTPacketConn) LocalAddr() net.Addr {
+	return c.conn.LocalAddr()
+}
+
+func (c *queuedUOTPacketConn) SetDeadline(deadline time.Time) error {
+	return c.conn.SetDeadline(deadline)
+}
+
+func (c *queuedUOTPacketConn) SetReadDeadline(deadline time.Time) error {
+	return c.conn.SetReadDeadline(deadline)
+}
+
+func (c *queuedUOTPacketConn) SetWriteDeadline(deadline time.Time) error {
+	return c.conn.SetWriteDeadline(deadline)
+}
+
+func targetFromSocksaddr(address M.Socksaddr) target {
+	host := address.AddrString()
+	if address.Addr.IsValid() {
+		host = address.Addr.Unmap().String()
+	}
+	return target{Host: host, Port: address.Port}
+}
+
+type gateWriter struct {
+	writer io.Writer
+	gate   chan struct{}
+	once   sync.Once
+}
+
+func newGateWriter(writer io.Writer) *gateWriter {
+	return &gateWriter{
+		writer: writer,
+		gate:   make(chan struct{}),
+	}
+}
+
+func (w *gateWriter) Write(payload []byte) (int, error) {
+	<-w.gate
+	return w.writer.Write(payload)
+}
+
+func (w *gateWriter) open() {
+	w.once.Do(func() { close(w.gate) })
+}
+
+var _ N.PacketConn = (*queuedUOTPacketConn)(nil)

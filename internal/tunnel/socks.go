@@ -6,12 +6,28 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"time"
 )
 
 type target struct {
 	Host string
 	Port uint16
+}
+
+func parseTargetHostPort(value string) (target, error) {
+	host, portText, err := net.SplitHostPort(value)
+	if err != nil {
+		return target{}, err
+	}
+	if host == "" {
+		return target{}, errors.New("target host is empty")
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 {
+		return target{}, errors.New("invalid target port")
+	}
+	return target{Host: host, Port: uint16(port)}, nil
 }
 
 func readTarget(r io.Reader) (target, error) {

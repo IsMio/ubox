@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"strconv"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -25,242 +24,215 @@ func Run(cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if sb != nil {
-		defer sb.Close()
-	}
+	defer sb.Close()
 	return runExit(cfg, sb, log)
 }
+
 func runEntry(cfg Config, log *slog.Logger) error {
-	tc, e := tlsConfig(cfg, true)
-	if e != nil {
-		return e
+	tlsConfig, err := tlsConfig(cfg, true)
+	if err != nil {
+		return err
 	}
-	ln, e := net.Listen("tcp", cfg.TunnelListen)
-	if e != nil {
-		return e
+	tunnelListener, err := net.Listen("tcp", cfg.TunnelListen)
+	if err != nil {
+		return err
 	}
-	defer ln.Close()
-	portal, e := net.Listen("tcp", cfg.Listen)
-	if e != nil {
-		return e
+	defer tunnelListener.Close()
+	socksListener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
 	}
-	defer portal.Close()
-	var hub *nativeHub
-	if cfg.UDPTransport == "auto" {
-		udpBind, err := udpListenForTunnel(ln.Addr())
-		if err != nil {
-			return err
-		}
-		hub, err = startNativeHub(udpBind, cfg)
-		if err != nil {
-			log.Warn("native UDP carrier unavailable; using TCP fallback", "error", err)
-			hub = nil
-		} else {
-			defer hub.Close()
-			log.Info("native UDP carrier listening", "address", udpBind)
-		}
-	}
-	log.Info("tunnel entry listening", "tunnel", ln.Addr().String(), "socks", portal.Addr().String())
+	defer socksListener.Close()
+
+	log.Info(
+		"tunnel entry listening",
+		"tunnel", tunnelListener.Addr().String(),
+		"socks", socksListener.Addr().String(),
+	)
 	sessions := newSessionPool(cfg.MaxSessions)
 	go func() {
 		for {
-			c, e := ln.Accept()
-			if e != nil {
-				log.Warn("tunnel accept stopped", "error", e)
+			raw, err := tunnelListener.Accept()
+			if err != nil {
+				log.Warn("tunnel accept stopped", "error", err)
 				return
 			}
-			go func(raw net.Conn) {
-				peer := raw.RemoteAddr().String()
-				log.Debug("tunnel TCP connection accepted", "peer", peer)
-				t := tls.Server(raw, tc)
-				if err := t.Handshake(); err != nil {
-					log.Warn("tunnel TLS handshake failed", "peer", peer, "error", err)
-					raw.Close()
-					return
-				}
-				state := t.ConnectionState()
-				if state.NegotiatedProtocol != alpn {
-					log.Warn(
-						"tunnel ALPN negotiation failed",
-						"peer", peer,
-						"actual", state.NegotiatedProtocol,
-						"expected", alpn,
-					)
-					t.Close()
-					return
-				}
-				if err := appHandshake(t, tokenValue(cfg), true); err != nil {
-					log.Warn("tunnel authentication handshake failed", "peer", peer, "error", err)
-					t.Close()
-					return
-				}
-				codec, err := newNativeDatagramCodec(t, true)
-				if err != nil {
-					log.Warn("native UDP session setup failed", "peer", peer, "error", err)
-					t.Close()
-					return
-				}
-				m, e := yamux.Server(t, yamux.DefaultConfig())
-				if e != nil {
-					log.Warn("yamux server setup failed", "peer", peer, "error", e)
-					t.Close()
-					return
-				}
-				session := sessions.add(m, codec)
-				if session == nil {
-					log.Warn("tunnel session limit reached", "peer", peer, "max_sessions", cfg.MaxSessions)
-					m.Close()
-					return
-				}
-				log.Info(
-					"tunnel session established",
-					"peer", peer,
-					"native_cid", codec.cid,
-					"tls_version", tls.VersionName(state.Version),
-					"alpn", state.NegotiatedProtocol,
-				)
-				if hub != nil {
-					hub.addSession(codec)
-					go probeNativeUDPSession(session, hub, cfg, log)
-					go func() {
-						<-m.CloseChan()
-						hub.removeSession(codec.cid)
-					}()
-				} else {
-					session.disableNativeUDP()
-				}
-			}(c)
+			go acceptEntrySession(raw, tlsConfig, cfg, sessions, log)
 		}
 	}()
+
 	for {
-		c, e := portal.Accept()
-		if e != nil {
-			return e
+		client, err := socksListener.Accept()
+		if err != nil {
+			return err
 		}
-		go func(c net.Conn) {
-			defer c.Close()
+		go func() {
+			defer client.Close()
 			session := sessions.nextSession()
-			handleSOCKS(c, session, cfg, hub)
-		}(c)
+			handleSOCKS(client, session, cfg)
+		}()
 	}
 }
 
-func udpListenForTunnel(addr net.Addr) (string, error) {
-	host, port, err := net.SplitHostPort(addr.String())
+func acceptEntrySession(
+	raw net.Conn,
+	config *tls.Config,
+	cfg Config,
+	sessions *sessionPool,
+	log *slog.Logger,
+) {
+	peer := raw.RemoteAddr().String()
+	tlsConn := tls.Server(raw, config)
+	if err := tlsConn.Handshake(); err != nil {
+		log.Warn("tunnel TLS handshake failed", "peer", peer, "error", err)
+		_ = raw.Close()
+		return
+	}
+	state := tlsConn.ConnectionState()
+	if state.NegotiatedProtocol != alpn {
+		log.Warn(
+			"tunnel ALPN negotiation failed",
+			"peer", peer,
+			"actual", state.NegotiatedProtocol,
+			"expected", alpn,
+		)
+		_ = tlsConn.Close()
+		return
+	}
+	if err := appHandshake(tlsConn, tokenValue(cfg), true); err != nil {
+		log.Warn("tunnel authentication handshake failed", "peer", peer, "error", err)
+		_ = tlsConn.Close()
+		return
+	}
+	mux, err := yamux.Server(tlsConn, yamux.DefaultConfig())
 	if err != nil {
-		return "", fmt.Errorf("derive UDP listener: %w", err)
+		log.Warn("yamux server setup failed", "peer", peer, "error", err)
+		_ = tlsConn.Close()
+		return
 	}
-	if host == "" {
-		host = "0.0.0.0"
+	if sessions.add(mux) == nil {
+		log.Warn("tunnel session limit reached", "peer", peer, "max_sessions", cfg.MaxSessions)
+		_ = mux.Close()
+		return
 	}
-	return net.JoinHostPort(host, port), nil
+	log.Info(
+		"tunnel session established",
+		"peer", peer,
+		"tls_version", tls.VersionName(state.Version),
+		"alpn", state.NegotiatedProtocol,
+	)
 }
-func runExit(cfg Config, sb *singBoxRuntime, log *slog.Logger) error {
-	tc, e := tlsConfig(cfg, false)
-	if e != nil {
-		return e
+
+func runExit(cfg Config, singBox *singBoxRuntime, log *slog.Logger) error {
+	tlsConfig, err := tlsConfig(cfg, false)
+	if err != nil {
+		return err
 	}
 	delay := 500 * time.Millisecond
 	for {
-		raw, e := dialTunnelServer(cfg, sb)
-		if e != nil {
-			log.Warn("tunnel server dial failed", "server", cfg.Server, "error", e)
+		raw, err := dialTunnelServer(cfg, singBox)
+		if err != nil {
+			log.Warn("tunnel server dial failed", "server", cfg.Server, "error", err)
 			time.Sleep(delay)
 			delay = nextDelay(delay)
 			continue
 		}
-		log.Debug("tunnel TCP connection established", "server", cfg.Server, "peer", raw.RemoteAddr().String())
-		t := tls.Client(raw, tc)
+		log.Debug(
+			"tunnel TCP connection established",
+			"server", cfg.Server,
+			"peer", raw.RemoteAddr().String(),
+		)
+		tlsConn := tls.Client(raw, tlsConfig)
 		stage := "tls handshake"
-		if e = t.Handshake(); e == nil {
+		if err = tlsConn.Handshake(); err == nil {
 			stage = "authentication handshake"
-			e = appHandshake(t, tokenValue(cfg), false)
+			err = appHandshake(tlsConn, tokenValue(cfg), false)
 		}
-		var negotiated string
-		if e == nil {
-			negotiated = t.ConnectionState().NegotiatedProtocol
-			if negotiated != alpn {
-				e = fmt.Errorf("ALPN mismatch: got %q, want %q", negotiated, alpn)
-			}
+		if err == nil && tlsConn.ConnectionState().NegotiatedProtocol != alpn {
+			err = fmt.Errorf(
+				"ALPN mismatch: got %q, want %q",
+				tlsConn.ConnectionState().NegotiatedProtocol,
+				alpn,
+			)
 		}
-		if e == nil {
-			stage = "native UDP session setup"
-			codec, codecErr := newNativeDatagramCodec(t, false)
-			if codecErr != nil {
-				e = codecErr
+		if err == nil {
+			stage = "yamux client setup"
+			mux, muxErr := yamux.Client(tlsConn, yamux.DefaultConfig())
+			if muxErr != nil {
+				err = muxErr
 			} else {
-				stage = "yamux client setup"
-				m, se := yamux.Client(t, yamux.DefaultConfig())
-				if se == nil {
-					log.Info(
-						"tunnel session established",
-						"server", cfg.Server,
-						"native_cid", codec.cid,
-						"tls_version", tls.VersionName(t.ConnectionState().Version),
-						"alpn", negotiated,
-					)
-					delay = 500 * time.Millisecond
-					for {
-						st, se := m.AcceptStream()
-						if se != nil {
-							log.Warn("tunnel session stream accept stopped", "error", se)
-							break
-						}
-						go func(st net.Conn) {
-							defer st.Close()
-							if e := handleExitStream(st, cfg, sb, codec, log); e != nil {
-								log.Warn("exit stream ended", "error", e)
-							}
-						}(st)
-					}
-					m.Close()
-				} else {
-					e = se
-				}
+				log.Info(
+					"tunnel session established",
+					"server", cfg.Server,
+					"tls_version", tls.VersionName(tlsConn.ConnectionState().Version),
+					"alpn", tlsConn.ConnectionState().NegotiatedProtocol,
+				)
+				delay = 500 * time.Millisecond
+				serveExitSession(mux, cfg, singBox, log)
+				_ = mux.Close()
+				err = fmt.Errorf("tunnel session closed")
 			}
 		}
-		if e != nil {
+		if err != nil {
 			log.Warn(
 				"tunnel connection attempt failed",
 				"server", cfg.Server,
 				"stage", stage,
 				"retry_in", delay.String(),
-				"error", e,
+				"error", err,
 			)
 		}
-		t.Close()
+		_ = tlsConn.Close()
 		time.Sleep(delay)
 		delay = nextDelay(delay)
 	}
 }
 
-func dialTunnelServer(cfg Config, sb *singBoxRuntime) (net.Conn, error) {
-	if sb != nil {
-		t, err := udpAddressTarget(cfg.Server)
+func serveExitSession(
+	mux *yamux.Session,
+	cfg Config,
+	singBox *singBoxRuntime,
+	log *slog.Logger,
+) {
+	semaphore := make(chan struct{}, cfg.MaxStreams)
+	for {
+		stream, err := mux.AcceptStream()
 		if err != nil {
-			return nil, fmt.Errorf("invalid tunnel server address: %w", err)
+			return
 		}
-		return sb.dialTunnelTCP(context.Background(), t)
+		select {
+		case semaphore <- struct{}{}:
+			go func() {
+				defer func() {
+					<-semaphore
+					_ = stream.Close()
+				}()
+				if err := handleExitStream(stream, cfg, singBox, log); err != nil {
+					log.Debug("exit stream ended", "error", err)
+				}
+			}()
+		default:
+			_ = stream.Close()
+		}
 	}
-	if cfg.ServerDialSOCKS5 == "" {
-		return net.DialTimeout("tcp", cfg.Server, time.Duration(cfg.ConnectTimeout))
-	}
-	host, portText, err := net.SplitHostPort(cfg.Server)
+}
+
+func dialTunnelServer(cfg Config, singBox *singBoxRuntime) (net.Conn, error) {
+	destination, err := parseTargetHostPort(cfg.Server)
 	if err != nil {
 		return nil, fmt.Errorf("invalid tunnel server address: %w", err)
 	}
-	port, err := strconv.ParseUint(portText, 10, 16)
-	if err != nil || port == 0 || host == "" {
-		return nil, fmt.Errorf("invalid tunnel server address: %s", cfg.Server)
-	}
-	return socksDialTimeout(cfg.ServerDialSOCKS5, target{Host: host, Port: uint16(port)}, time.Duration(cfg.ConnectTimeout))
+	return singBox.dialTunnelTCP(context.Background(), destination)
 }
 
-func nextDelay(d time.Duration) time.Duration {
-	d *= 2
-	if d > 30*time.Second {
+func nextDelay(duration time.Duration) time.Duration {
+	duration *= 2
+	if duration > 30*time.Second {
 		return 30 * time.Second
 	}
-	return d
+	return duration
 }
-func tokenValue(c Config) string { return env(c.TokenEnv) }
+
+func tokenValue(cfg Config) string {
+	return env(cfg.TokenEnv)
+}

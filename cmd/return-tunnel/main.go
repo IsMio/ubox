@@ -14,7 +14,7 @@ func main() {
 		usage()
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
-	file := fs.String("config", "return-tunnel.yaml", "configuration file")
+	file := fs.String("config", "return-tunnel.json", "configuration file")
 	_ = fs.Parse(os.Args[2:])
 	cfg, err := tunnel.LoadConfig(*file)
 	if err != nil {

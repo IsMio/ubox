@@ -54,10 +54,6 @@ type udpMetricsRegistry struct {
 	packetsExit        atomic.Uint64
 	bytesEntry         atomic.Uint64
 	bytesExit          atomic.Uint64
-	nativePacketsEntry atomic.Uint64
-	nativePacketsExit  atomic.Uint64
-	nativeBytesEntry   atomic.Uint64
-	nativeBytesExit    atomic.Uint64
 	resolveHits        atomic.Uint64
 	resolveMisses      atomic.Uint64
 	dropMu             sync.Mutex
@@ -102,12 +98,6 @@ func (m *udpMetricsRegistry) prometheusText() string {
 	b.WriteString("# TYPE return_tunnel_udp_bytes_total counter\n")
 	fmt.Fprintf(&b, "return_tunnel_udp_bytes_total{direction=\"entry_to_exit\"} %d\n", m.bytesEntry.Load())
 	fmt.Fprintf(&b, "return_tunnel_udp_bytes_total{direction=\"exit_to_entry\"} %d\n", m.bytesExit.Load())
-	b.WriteString("# TYPE return_tunnel_native_udp_packets_total counter\n")
-	fmt.Fprintf(&b, "return_tunnel_native_udp_packets_total{direction=\"entry_to_exit\"} %d\n", m.nativePacketsEntry.Load())
-	fmt.Fprintf(&b, "return_tunnel_native_udp_packets_total{direction=\"exit_to_entry\"} %d\n", m.nativePacketsExit.Load())
-	b.WriteString("# TYPE return_tunnel_native_udp_bytes_total counter\n")
-	fmt.Fprintf(&b, "return_tunnel_native_udp_bytes_total{direction=\"entry_to_exit\"} %d\n", m.nativeBytesEntry.Load())
-	fmt.Fprintf(&b, "return_tunnel_native_udp_bytes_total{direction=\"exit_to_entry\"} %d\n", m.nativeBytesExit.Load())
 	b.WriteString("# TYPE return_tunnel_udp_resolve_cache_total counter\n")
 	fmt.Fprintf(&b, "return_tunnel_udp_resolve_cache_total{result=\"hit\"} %d\n", m.resolveHits.Load())
 	fmt.Fprintf(&b, "return_tunnel_udp_resolve_cache_total{result=\"miss\"} %d\n", m.resolveMisses.Load())
