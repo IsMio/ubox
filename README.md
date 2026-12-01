@@ -4,10 +4,11 @@
 and an embedded sing-box runtime on the exit host.
 
 The entry accepts SOCKS5 CONNECT and UDP ASSOCIATE. Application traffic uses a
-long-lived TLS connection multiplexed by yamux. UDP is carried only by UoT v2
-over that stream. ubox does not start a sing-box inbound, listen on an
-additional sing-box port, or fall back to direct UDP, TCP carrier, SOCKS, or a
-legacy unencrypted UDP path.
+long-lived TLS connection multiplexed by yamux. UDP has two compatible carriers:
+the original SOCKS5 datagram framing over yamux, and an authenticated native UDP
+carrier negotiated from the same TLS session. `udp_transport: auto` tries the
+native carrier and falls back to the yamux carrier when negotiation fails.
+ubox does not start a sing-box inbound or expose an additional sing-box port.
 
 The exit builds a sing-box Router in the same process. Both endpoints are JSON.
 The exit config supplies only the outbound declarations and the two tags ubox
@@ -94,16 +95,24 @@ For Shadowsocks and SOCKS outbounds, `udp_over_tcp` is accepted only as:
 {"enabled": true, "version": 2}
 ```
 
-The old `inbounds`, `route`, `sing_box`, `config_file`, `udp_transport`,
-`udp_datagram_max_age`, `udp_datagram_mtu`, `server_dial_socks5`, and
-`dial_socks5` fields are unknown and are rejected.
+The old `inbounds`, `route`, `sing_box`, `config_file`,
+`server_dial_socks5`, and `dial_socks5` fields are unknown and are rejected.
 
 ## UDP behavior
 
-SOCKS5 UDP ASSOCIATE remains the client interface. The first client datagram
-selects the initial UoT destination, then the exit routes the packet connection
-through its embedded Router. Subsequent packets retain their own UoT
-destination.
+SOCKS5 UDP ASSOCIATE remains the client interface.
+
+`udp_transport: tcp` keeps the original SOCKS5 UDP framing over a long-lived
+yamux stream. Datagrams are length-prefixed, queued per association, and sent by
+an independent writer. Datagrams beyond the queue limits or maximum queue age
+are dropped.
+
+`udp_transport: auto` negotiates the authenticated native UDP carrier over the
+existing TLS control session. Entry and exit derive directional AES-GCM keys
+from TLS exporter material and use a replay window, target generations,
+1200-byte packets by default, and whole-datagram fragment reassembly. If native
+setup fails, the association falls back to the yamux path. Both roles must use
+`auto`.
 
 Each association has a bounded queue with a single writer. Existing frames are
 batched into one stream write without waiting to create a batch. Packets are
@@ -112,8 +121,7 @@ dropped when a queue limit is reached or their maximum queue age expires.
 Destination resolution is cached per association. Pure IP destinations are
 validated once. Domain results are cached for `udp_resolve_cache_ttl`, and the
 private-address policy is applied to every resolved destination, including
-cached results and later UoT packets. An idle UoT frame preserves the outbound
-NAT mapping without relabeling keepalives as application payload.
+cached results. An idle carrier packet preserves the outbound NAT mapping.
 
 UDP is best effort. ubox does not retransmit UDP. A real symmetric NAT upstream
 cannot be made cone NAT by this software; use a fixed public UDP exit or relay
@@ -129,7 +137,10 @@ when the application requires a stable public mapping.
 | `udp_queue_bytes` | `65536` | Maximum queued frame bytes |
 | `udp_max_queue_age` | `50ms` | Maximum age before a queued frame is dropped |
 | `udp_resolve_cache_ttl` | `60s` | Domain resolution cache lifetime |
-| `udp_keepalive` | `20s` | Idle UoT keepalive interval |
+| `udp_keepalive` | `20s` | Idle NAT mapping keepalive interval |
+| `udp_datagram_max_age` | `500ms` | Reject stale native UDP datagrams |
+| `udp_datagram_mtu` | `1200` | Native carrier packet size |
+| `udp_transport` | `tcp` | `tcp` or `auto` |
 | `metrics_listen` | empty | Optional metrics listener |
 
 ## Commands
@@ -164,14 +175,15 @@ private keys.
 
 When `metrics_listen` is set, Prometheus text is available at `/metrics` and a
 health response at `/healthz`. UDP metrics include active associations, packet
-and byte counters, queue depth and dwell, stream write-block time, resolution
-cache hits and misses, and drop reasons. Bind this listener to loopback unless
-a firewall restricts access.
+and byte counters for both carriers, queue depth and dwell, stream write-block
+time, resolution cache hits and misses, and drop reasons. Bind this listener to
+loopback unless a firewall restricts access.
 
 ## Rollout
 
 Run the new binary and JSON config on alternate ports and systemd units first.
 Keep the previous binary and its configuration for rollback. During shadow
 testing, verify that the exit's `tunnel_outbound` reaches the entry and that a
-SOCKS5 UDP ASSOCIATE can exchange packets with a fixed echo server before
-switching the client's SOCKS port.
+SOCKS5 UDP ASSOCIATE can exchange packets with a fixed echo server. Test
+`udp_transport: tcp` first, then enable `auto` on both endpoints and confirm
+native metrics before switching the client's SOCKS port.

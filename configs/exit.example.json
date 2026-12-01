@@ -37,5 +37,8 @@
   "udp_max_queue_age": "50ms",
   "udp_resolve_cache_ttl": "60s",
   "udp_keepalive": "20s",
+  "udp_datagram_max_age": "500ms",
+  "udp_datagram_mtu": 1200,
+  "udp_transport": "tcp",
   "metrics_listen": ""
 }

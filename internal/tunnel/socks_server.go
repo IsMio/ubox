@@ -11,10 +11,9 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
-	"github.com/sagernet/sing/common/uot"
 )
 
-func handleSOCKS(client net.Conn, session *tunnelSession, cfg Config) {
+func handleSOCKS(client net.Conn, session *tunnelSession, cfg Config, hub *nativeHub) {
 	var header [2]byte
 	if _, err := io.ReadFull(client, header[:]); err != nil || header[0] != 5 {
 		return
@@ -48,7 +47,7 @@ func handleSOCKS(client net.Conn, session *tunnelSession, cfg Config) {
 	case socksCmdConnect:
 		tcpSOCKS(client, session.mux, destination, cfg)
 	case socksCmdUDP:
-		udpSOCKS(client, session.mux, cfg)
+		udpSOCKS(client, session, cfg, hub)
 	default:
 		_, _ = client.Write(socksErrorReply(7))
 	}
@@ -82,7 +81,7 @@ func tcpSOCKS(client net.Conn, muxSession *yamux.Session, destination target, cf
 	_ = bridge(client, stream)
 }
 
-func udpSOCKS(client net.Conn, muxSession *yamux.Session, cfg Config) {
+func udpSOCKS(client net.Conn, session *tunnelSession, cfg Config, hub *nativeHub) {
 	udpClient, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		_, _ = client.Write(socksErrorReply(1))
@@ -90,7 +89,31 @@ func udpSOCKS(client net.Conn, muxSession *yamux.Session, cfg Config) {
 	}
 	defer udpClient.Close()
 
-	stream, err := muxSession.Open()
+	if cfg.UDPTransport == "auto" && session.nativeUDPAvailable() {
+		stream, err := session.mux.Open()
+		if err == nil {
+			native, nativeErr := tryNativeEntryAssociation(
+				stream,
+				udpClient,
+				session,
+				hub,
+				cfg,
+				func() error {
+					return writeUDPAssociateReply(client, udpClient)
+				},
+			)
+			if native {
+				return
+			}
+			_ = stream.Close()
+			session.disableNativeUDP()
+			if nativeErr != nil {
+				processUDPStats.recordDrop("native_fallback")
+			}
+		}
+	}
+
+	stream, err := session.mux.Open()
 	if err != nil {
 		_, _ = client.Write(socksErrorReply(1))
 		return
@@ -98,13 +121,6 @@ func udpSOCKS(client net.Conn, muxSession *yamux.Session, cfg Config) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(time.Duration(cfg.ConnectTimeout)))
 	if _, err = stream.Write([]byte{1, cmdUDP, 0, 0}); err != nil {
-		return
-	}
-	request := uot.Request{
-		IsConnect:   false,
-		Destination: uot.RequestDestination(uot.Version),
-	}
-	if err = writeUOTRequest(stream, request); err != nil {
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
@@ -118,15 +134,6 @@ func udpSOCKS(client net.Conn, muxSession *yamux.Session, cfg Config) {
 		time.Duration(cfg.IdleTimeout),
 		cfg,
 	)
-}
-
-func writeUOTRequest(writer io.Writer, request uot.Request) error {
-	buffer, err := uot.EncodeRequest(request)
-	if err != nil {
-		return err
-	}
-	defer buffer.Release()
-	return writeFull(writer, buffer.Bytes())
 }
 
 func writeUDPAssociateReply(client net.Conn, udpSocket *net.UDPConn) error {
@@ -157,13 +164,14 @@ func handleExitStream(
 	stream net.Conn,
 	cfg Config,
 	singBox *singBoxRuntime,
+	codec *nativeDatagramCodec,
 	log *slog.Logger,
 ) error {
 	var header [4]byte
 	if _, err := io.ReadFull(stream, header[:]); err != nil {
 		return err
 	}
-	if header[0] != 1 || header[2] != 0 || header[3] != 0 {
+	if (header[0] != 1 && header[0] != 2) || header[2] != 0 || header[3] != 0 {
 		return errors.New("bad stream header")
 	}
 	switch header[1] {
@@ -174,7 +182,14 @@ func handleExitStream(
 		}
 		return handleExitTCP(stream, destination, cfg, singBox)
 	case cmdUDP:
-		return udpExit(stream, cfg, singBox, log)
+		if header[0] == 2 && cfg.UDPTransport == "auto" {
+			return udpExitNative(stream, cfg, singBox, codec, log)
+		}
+		if header[0] == 2 {
+			_, _ = stream.Write([]byte{1})
+			return errors.New("native UDP transport is disabled")
+		}
+		return udpExit(stream, cfg, singBox)
 	default:
 		return errors.New("unsupported exit stream command")
 	}

@@ -60,6 +60,9 @@ type Config struct {
 	UDPMaxQueueAge      Duration        `json:"udp_max_queue_age,omitempty"`
 	UDPResolveCacheTTL  Duration        `json:"udp_resolve_cache_ttl,omitempty"`
 	UDPKeepAlive        Duration        `json:"udp_keepalive,omitempty"`
+	UDPDatagramMaxAge   Duration        `json:"udp_datagram_max_age,omitempty"`
+	UDPDatagramMTU      int             `json:"udp_datagram_mtu,omitempty"`
+	UDPTransport        string          `json:"udp_transport,omitempty"`
 	MetricsListen       string          `json:"metrics_listen,omitempty"`
 }
 
@@ -249,6 +252,15 @@ func (c *Config) applyDefaults() {
 	if c.UDPKeepAlive == 0 {
 		c.UDPKeepAlive = Duration(20 * time.Second)
 	}
+	if c.UDPDatagramMaxAge == 0 {
+		c.UDPDatagramMaxAge = Duration(500 * time.Millisecond)
+	}
+	if c.UDPDatagramMTU == 0 {
+		c.UDPDatagramMTU = 1200
+	}
+	if c.UDPTransport == "" {
+		c.UDPTransport = "tcp"
+	}
 }
 
 func (c Config) Validate() error {
@@ -290,6 +302,15 @@ func (c Config) Validate() error {
 	}
 	if c.UDPKeepAlive < Duration(time.Second) || c.UDPKeepAlive > Duration(5*time.Minute) {
 		return errors.New("udp_keepalive must be 1s..5m")
+	}
+	if c.UDPDatagramMaxAge < Duration(50*time.Millisecond) || c.UDPDatagramMaxAge > Duration(5*time.Second) {
+		return errors.New("udp_datagram_max_age must be 50ms..5s")
+	}
+	if c.UDPDatagramMTU < 576 || c.UDPDatagramMTU > 1400 {
+		return errors.New("udp_datagram_mtu must be 576..1400")
+	}
+	if c.UDPTransport != "tcp" && c.UDPTransport != "auto" {
+		return errors.New("udp_transport must be tcp or auto")
 	}
 	if c.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.Listen); err != nil {

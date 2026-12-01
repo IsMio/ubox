@@ -4,127 +4,95 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"net"
 	"sync"
 	"time"
 )
 
 const (
 	maxUDPFrame       = 65535
-	maxUOTFrame       = 1 + 16 + 2 + 2 + maxUDPFrame
 	maxUDPBatchFrames = 32
 	maxUDPBatchBytes  = 64 * 1024
 )
 
 var (
 	udpFramePool = sync.Pool{New: func() any {
-		buffer := make([]byte, maxUOTFrame)
-		return &buffer
+		b := make([]byte, maxUDPFrame+2)
+		return &b
 	}}
 	udpBatchPool = sync.Pool{New: func() any {
-		buffer := make([]byte, maxUDPBatchBytes)
-		return &buffer
+		b := make([]byte, maxUDPBatchBytes)
+		return &b
 	}}
 )
 
-func writeFull(writer io.Writer, payload []byte) error {
-	for len(payload) > 0 {
-		written, err := writer.Write(payload)
+func encodeUDPFrame(payload []byte) (*[]byte, error) {
+	if len(payload) == 0 || len(payload) > maxUDPFrame {
+		return nil, errors.New("invalid UDP frame size")
+	}
+	p := udpFramePool.Get().(*[]byte)
+	b := (*p)[:len(payload)+2]
+	binary.BigEndian.PutUint16(b[:2], uint16(len(payload)))
+	copy(b[2:], payload)
+	*p = b
+	return p, nil
+}
+
+func releaseUDPFrame(p *[]byte) {
+	if p == nil {
+		return
+	}
+	*p = (*p)[:cap(*p)]
+	udpFramePool.Put(p)
+}
+
+func writeUDPFrame(w io.Writer, payload []byte) error {
+	frame, err := encodeUDPFrame(payload)
+	if err != nil {
+		return err
+	}
+	defer releaseUDPFrame(frame)
+	return writeFull(w, (*frame)[:len(payload)+2])
+}
+
+func readUDPFrameInto(r io.Reader, scratch []byte) ([]byte, error) {
+	var size [2]byte
+	if _, err := io.ReadFull(r, size[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(size[:]))
+	if n == 0 {
+		return nil, errors.New("empty UDP frame")
+	}
+	if n > len(scratch) {
+		return nil, errors.New("UDP frame exceeds receive buffer")
+	}
+	if _, err := io.ReadFull(r, scratch[:n]); err != nil {
+		return nil, err
+	}
+	return scratch[:n], nil
+}
+
+func readUDPFrame(r io.Reader) ([]byte, error) {
+	scratch := make([]byte, maxUDPFrame)
+	frame, err := readUDPFrameInto(r, scratch)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), frame...), nil
+}
+
+func writeFull(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
 		if err != nil {
 			return err
 		}
-		if written <= 0 || written > len(payload) {
+		if n <= 0 || n > len(p) {
 			return io.ErrShortWrite
 		}
-		payload = payload[written:]
+		p = p[n:]
 	}
 	return nil
-}
-
-func marshalUOTFrame(destination target, payload []byte) ([]byte, error) {
-	if len(payload) > maxUDPFrame {
-		return nil, errors.New("UDP payload exceeds 65535 bytes")
-	}
-	frame := make([]byte, 0, 1+len(destination.Host)+4+len(payload))
-	ip := net.ParseIP(destination.Host)
-	switch {
-	case ip == nil:
-		if len(destination.Host) == 0 || len(destination.Host) > 255 {
-			return nil, errors.New("invalid UDP destination domain")
-		}
-		frame = append(frame, 2, byte(len(destination.Host)))
-		frame = append(frame, destination.Host...)
-	case ip.To4() != nil:
-		frame = append(frame, 0)
-		frame = append(frame, ip.To4()...)
-	default:
-		frame = append(frame, 1)
-		frame = append(frame, ip.To16()...)
-	}
-	var port [2]byte
-	binary.BigEndian.PutUint16(port[:], destination.Port)
-	frame = append(frame, port[:]...)
-	var payloadLength [2]byte
-	binary.BigEndian.PutUint16(payloadLength[:], uint16(len(payload)))
-	frame = append(frame, payloadLength[:]...)
-	frame = append(frame, payload...)
-	return frame, nil
-}
-
-func readUOTFrame(reader io.Reader, scratch []byte) (target, []byte, error) {
-	var family [1]byte
-	if _, err := io.ReadFull(reader, family[:]); err != nil {
-		return target{}, nil, err
-	}
-	var host string
-	switch family[0] {
-	case 0:
-		var address [4]byte
-		if _, err := io.ReadFull(reader, address[:]); err != nil {
-			return target{}, nil, err
-		}
-		host = net.IP(address[:]).String()
-	case 1:
-		var address [16]byte
-		if _, err := io.ReadFull(reader, address[:]); err != nil {
-			return target{}, nil, err
-		}
-		host = net.IP(address[:]).String()
-	case 2:
-		var length [1]byte
-		if _, err := io.ReadFull(reader, length[:]); err != nil {
-			return target{}, nil, err
-		}
-		if length[0] == 0 {
-			return target{}, nil, errors.New("empty UoT destination")
-		}
-		address := make([]byte, int(length[0]))
-		if _, err := io.ReadFull(reader, address); err != nil {
-			return target{}, nil, err
-		}
-		host = string(address)
-	default:
-		return target{}, nil, errors.New("invalid UoT address family")
-	}
-	var port [2]byte
-	if _, err := io.ReadFull(reader, port[:]); err != nil {
-		return target{}, nil, err
-	}
-	var length [2]byte
-	if _, err := io.ReadFull(reader, length[:]); err != nil {
-		return target{}, nil, err
-	}
-	payloadLength := int(binary.BigEndian.Uint16(length[:]))
-	if payloadLength > len(scratch) {
-		return target{}, nil, errors.New("UoT payload exceeds receive buffer")
-	}
-	if _, err := io.ReadFull(reader, scratch[:payloadLength]); err != nil {
-		return target{}, nil, err
-	}
-	return target{
-		Host: host,
-		Port: binary.BigEndian.Uint16(port[:]),
-	}, scratch[:payloadLength], nil
 }
 
 type udpQueueDirection string
@@ -154,12 +122,8 @@ type udpFrameQueue struct {
 	done   chan error
 }
 
-func newUDPFrameQueue(
-	cfg Config,
-	writer io.Writer,
-	direction udpQueueDirection,
-) *udpFrameQueue {
-	queue := &udpFrameQueue{
+func newUDPFrameQueue(cfg Config, writer io.Writer, direction udpQueueDirection) *udpFrameQueue {
+	q := &udpFrameQueue{
 		writer:     writer,
 		maxPackets: cfg.UDPQueuePackets,
 		maxBytes:   cfg.UDPQueueBytes,
@@ -167,67 +131,54 @@ func newUDPFrameQueue(
 		direction:  direction,
 		done:       make(chan error, 1),
 	}
-	if queue.maxPackets <= 0 {
-		queue.maxPackets = 32
+	if q.maxPackets <= 0 {
+		q.maxPackets = 32
 	}
-	if queue.maxBytes <= 0 {
-		queue.maxBytes = 64 * 1024
+	if q.maxBytes <= 0 {
+		q.maxBytes = 64 * 1024
 	}
-	if queue.maxAge <= 0 {
-		queue.maxAge = 50 * time.Millisecond
+	if q.maxAge <= 0 {
+		q.maxAge = 50 * time.Millisecond
 	}
-	queue.cond = sync.NewCond(&queue.mu)
-	go queue.run()
-	return queue
+	q.cond = sync.NewCond(&q.mu)
+	go q.run()
+	return q
 }
 
-func (q *udpFrameQueue) enqueue(frame []byte) error {
-	if len(frame) == 0 || len(frame) > maxUOTFrame {
-		return errors.New("invalid UoT frame size")
+func (q *udpFrameQueue) enqueue(payload []byte) error {
+	frame, err := encodeUDPFrame(payload)
+	if err != nil {
+		return err
 	}
-	if len(frame) > q.maxBytes {
-		processUDPStats.recordDrop("packet_too_large")
-		return nil
-	}
-	bufferPointer := udpFramePool.Get().(*[]byte)
-	buffer := (*bufferPointer)[:len(frame)]
-	copy(buffer, frame)
-
 	now := time.Now()
+
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		releaseUDPFrame(bufferPointer)
+		releaseUDPFrame(frame)
 		return io.ErrClosedPipe
 	}
 	q.expireLocked(now)
 	for len(q.items) >= q.maxPackets {
 		q.dropOldestLocked("queue_full")
 	}
-	for q.bytes+len(buffer) > q.maxBytes && len(q.items) > 0 {
+	frameSize := len(payload) + 2
+	for q.bytes+frameSize > q.maxBytes && len(q.items) > 0 {
 		q.dropOldestLocked("queue_bytes")
 	}
-	q.items = append(q.items, queuedUDPFrame{frame: bufferPointer, queued: now})
-	q.bytes += len(buffer)
+	q.items = append(q.items, queuedUDPFrame{frame: frame, queued: now})
+	q.bytes += frameSize
 	processUDPStats.queueDepth.Add(1)
 	if q.direction == udpEntryToExit {
 		processUDPStats.packetsEntry.Add(1)
-		processUDPStats.bytesEntry.Add(uint64(len(frame)))
+		processUDPStats.bytesEntry.Add(uint64(len(payload)))
 	} else {
 		processUDPStats.packetsExit.Add(1)
-		processUDPStats.bytesExit.Add(uint64(len(frame)))
+		processUDPStats.bytesExit.Add(uint64(len(payload)))
 	}
 	q.cond.Signal()
 	q.mu.Unlock()
 	return nil
-}
-
-func releaseUDPFrame(frame *[]byte) {
-	if frame == nil {
-		return
-	}
-	*frame = (*frame)[:cap(*frame)]
-	udpFramePool.Put(frame)
 }
 
 func (q *udpFrameQueue) expireLocked(now time.Time) {
@@ -281,18 +232,18 @@ func (q *udpFrameQueue) run() {
 		processUDPStats.queueDepth.Add(-int64(batchCount))
 		q.mu.Unlock()
 
-		bufferPointer := udpBatchPool.Get().(*[]byte)
-		batchBuffer := (*bufferPointer)[:0]
+		bufp := udpBatchPool.Get().(*[]byte)
+		batchBuf := (*bufp)[:0]
 		writeTime := time.Now()
 		for _, item := range batch {
 			processUDPStats.queueDwell.observe(time.Since(item.queued).Seconds())
-			batchBuffer = append(batchBuffer, (*item.frame)...)
+			batchBuf = append(batchBuf, (*item.frame)...)
 			releaseUDPFrame(item.frame)
 		}
-		err := writeFull(q.writer, batchBuffer)
+		err := writeFull(q.writer, batchBuf)
 		processUDPStats.writeBlock.observe(time.Since(writeTime).Seconds())
-		*bufferPointer = (*bufferPointer)[:cap(*bufferPointer)]
-		udpBatchPool.Put(bufferPointer)
+		*bufp = (*bufp)[:cap(*bufp)]
+		udpBatchPool.Put(bufp)
 		if err != nil {
 			q.mu.Lock()
 			q.closed = true

@@ -44,6 +44,21 @@ func runEntry(cfg Config, log *slog.Logger) error {
 	}
 	defer socksListener.Close()
 
+	var hub *nativeHub
+	if cfg.UDPTransport == "auto" {
+		udpBind, err := udpListenForTunnel(tunnelListener.Addr())
+		if err != nil {
+			return err
+		}
+		hub, err = startNativeHub(udpBind, cfg)
+		if err != nil {
+			log.Warn("native UDP carrier unavailable; using TCP fallback", "error", err)
+			hub = nil
+		} else {
+			defer hub.Close()
+			log.Info("native UDP carrier listening", "address", udpBind)
+		}
+	}
 	log.Info(
 		"tunnel entry listening",
 		"tunnel", tunnelListener.Addr().String(),
@@ -57,7 +72,7 @@ func runEntry(cfg Config, log *slog.Logger) error {
 				log.Warn("tunnel accept stopped", "error", err)
 				return
 			}
-			go acceptEntrySession(raw, tlsConfig, cfg, sessions, log)
+			go acceptEntrySession(raw, tlsConfig, cfg, sessions, hub, log)
 		}
 	}()
 
@@ -69,7 +84,7 @@ func runEntry(cfg Config, log *slog.Logger) error {
 		go func() {
 			defer client.Close()
 			session := sessions.nextSession()
-			handleSOCKS(client, session, cfg)
+			handleSOCKS(client, session, cfg, hub)
 		}()
 	}
 }
@@ -79,6 +94,7 @@ func acceptEntrySession(
 	config *tls.Config,
 	cfg Config,
 	sessions *sessionPool,
+	hub *nativeHub,
 	log *slog.Logger,
 ) {
 	peer := raw.RemoteAddr().String()
@@ -104,13 +120,20 @@ func acceptEntrySession(
 		_ = tlsConn.Close()
 		return
 	}
+	codec, err := newNativeDatagramCodec(tlsConn, true)
+	if err != nil {
+		log.Warn("native UDP session setup failed", "peer", peer, "error", err)
+		_ = tlsConn.Close()
+		return
+	}
 	mux, err := yamux.Server(tlsConn, yamux.DefaultConfig())
 	if err != nil {
 		log.Warn("yamux server setup failed", "peer", peer, "error", err)
 		_ = tlsConn.Close()
 		return
 	}
-	if sessions.add(mux) == nil {
+	session := sessions.add(mux, codec)
+	if session == nil {
 		log.Warn("tunnel session limit reached", "peer", peer, "max_sessions", cfg.MaxSessions)
 		_ = mux.Close()
 		return
@@ -118,9 +141,31 @@ func acceptEntrySession(
 	log.Info(
 		"tunnel session established",
 		"peer", peer,
+		"native_cid", codec.cid,
 		"tls_version", tls.VersionName(state.Version),
 		"alpn", state.NegotiatedProtocol,
 	)
+	if hub != nil {
+		hub.addSession(codec)
+		go probeNativeUDPSession(session, hub, cfg, log)
+		go func() {
+			<-mux.CloseChan()
+			hub.removeSession(codec.cid)
+		}()
+	} else {
+		session.disableNativeUDP()
+	}
+}
+
+func udpListenForTunnel(address net.Addr) (string, error) {
+	host, port, err := net.SplitHostPort(address.String())
+	if err != nil {
+		return "", fmt.Errorf("derive UDP listener: %w", err)
+	}
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func runExit(cfg Config, singBox *singBoxRuntime, log *slog.Logger) error {
@@ -156,21 +201,28 @@ func runExit(cfg Config, singBox *singBoxRuntime, log *slog.Logger) error {
 			)
 		}
 		if err == nil {
-			stage = "yamux client setup"
-			mux, muxErr := yamux.Client(tlsConn, yamux.DefaultConfig())
-			if muxErr != nil {
-				err = muxErr
+			stage = "native UDP session setup"
+			codec, codecErr := newNativeDatagramCodec(tlsConn, false)
+			if codecErr != nil {
+				err = codecErr
 			} else {
-				log.Info(
-					"tunnel session established",
-					"server", cfg.Server,
-					"tls_version", tls.VersionName(tlsConn.ConnectionState().Version),
-					"alpn", tlsConn.ConnectionState().NegotiatedProtocol,
-				)
-				delay = 500 * time.Millisecond
-				serveExitSession(mux, cfg, singBox, log)
-				_ = mux.Close()
-				err = fmt.Errorf("tunnel session closed")
+				stage = "yamux client setup"
+				mux, muxErr := yamux.Client(tlsConn, yamux.DefaultConfig())
+				if muxErr != nil {
+					err = muxErr
+				} else {
+					log.Info(
+						"tunnel session established",
+						"server", cfg.Server,
+						"native_cid", codec.cid,
+						"tls_version", tls.VersionName(tlsConn.ConnectionState().Version),
+						"alpn", tlsConn.ConnectionState().NegotiatedProtocol,
+					)
+					delay = 500 * time.Millisecond
+					serveExitSession(mux, cfg, singBox, codec, log)
+					_ = mux.Close()
+					err = fmt.Errorf("tunnel session closed")
+				}
 			}
 		}
 		if err != nil {
@@ -192,6 +244,7 @@ func serveExitSession(
 	mux *yamux.Session,
 	cfg Config,
 	singBox *singBoxRuntime,
+	codec *nativeDatagramCodec,
 	log *slog.Logger,
 ) {
 	semaphore := make(chan struct{}, cfg.MaxStreams)
@@ -207,7 +260,7 @@ func serveExitSession(
 					<-semaphore
 					_ = stream.Close()
 				}()
-				if err := handleExitStream(stream, cfg, singBox, log); err != nil {
+				if err := handleExitStream(stream, cfg, singBox, codec, log); err != nil {
 					log.Debug("exit stream ended", "error", err)
 				}
 			}()

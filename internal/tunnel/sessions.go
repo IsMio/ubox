@@ -6,6 +6,15 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
+type nativeUDPStatus uint8
+
+const (
+	nativeUDPUnknown nativeUDPStatus = iota
+	nativeUDPProbing
+	nativeUDPAvailable
+	nativeUDPUnavailable
+)
+
 type sessionPool struct {
 	max int
 
@@ -16,7 +25,12 @@ type sessionPool struct {
 }
 
 type tunnelSession struct {
-	mux *yamux.Session
+	mux   *yamux.Session
+	codec *nativeDatagramCodec
+	cid   uint64
+
+	udpMu     sync.RWMutex
+	udpStatus nativeUDPStatus
 }
 
 func newSessionPool(max int) *sessionPool {
@@ -28,7 +42,7 @@ func newSessionPool(max int) *sessionPool {
 	return pool
 }
 
-func (p *sessionPool) add(session *yamux.Session) *tunnelSession {
+func (p *sessionPool) add(session *yamux.Session, codec *nativeDatagramCodec) *tunnelSession {
 	p.mu.Lock()
 	p.pruneLocked()
 	if len(p.sessions) >= p.max {
@@ -36,11 +50,43 @@ func (p *sessionPool) add(session *yamux.Session) *tunnelSession {
 		return nil
 	}
 	entry := &tunnelSession{mux: session}
+	if codec != nil {
+		entry.codec = codec
+		entry.cid = codec.cid
+	} else {
+		entry.udpStatus = nativeUDPUnavailable
+	}
 	p.sessions = append(p.sessions, entry)
 	p.cond.Signal()
 	p.mu.Unlock()
 	go p.watch(session)
 	return entry
+}
+
+func (s *tunnelSession) beginNativeUDPProbe() bool {
+	s.udpMu.Lock()
+	defer s.udpMu.Unlock()
+	if s.codec == nil || s.udpStatus != nativeUDPUnknown {
+		return false
+	}
+	s.udpStatus = nativeUDPProbing
+	return true
+}
+
+func (s *tunnelSession) nativeUDPAvailable() bool {
+	s.udpMu.RLock()
+	defer s.udpMu.RUnlock()
+	return s.udpStatus == nativeUDPAvailable
+}
+
+func (s *tunnelSession) setNativeUDPStatus(status nativeUDPStatus) {
+	s.udpMu.Lock()
+	s.udpStatus = status
+	s.udpMu.Unlock()
+}
+
+func (s *tunnelSession) disableNativeUDP() {
+	s.setNativeUDPStatus(nativeUDPUnavailable)
 }
 
 func (p *sessionPool) watch(session *yamux.Session) {
